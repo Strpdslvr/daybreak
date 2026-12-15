@@ -1,6 +1,6 @@
 id = "daybreak"
 name = "Daybreak"
-version = "0.1.0"
+version = "0.2.0"
 description = "What you need on screen, in one menu that is nice to use"
 authors = ["StripedSilver"]
 license = "MIT"

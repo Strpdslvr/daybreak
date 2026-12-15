@@ -1,6 +1,7 @@
 //! Everything that reads the game or draws with it. When Sunrise's API changes, this file and `lib.rs` change with it.
-use crate::app::{Effect, Gear, Snd, World};
+use crate::app::{Effect, Food, Gear, Snd, World, key_label, plain};
 use crate::paint::Canvas;
+use crate::spots::{At, server_id};
 use mod_api::client::hud_layout::{Blend, GuiDraw, PoseOp};
 use mod_api::*;
 use std::collections::HashMap;
@@ -23,6 +24,9 @@ impl Reader {
         if let Some([yaw, _]) = me.rotation(host) {
             self.world.yaw = yaw;
         }
+        if let Some(eye) = me.eye_position(host) {
+            self.world.eye = eye;
+        }
         if let Some(stats) = host.client_session().client_frame_stats() {
             self.world.fps = stats.fps.round() as u32;
         }
@@ -30,7 +34,8 @@ impl Reader {
     }
     /// The rest, every tick.
     pub fn tick(&mut self, host: &dyn ClientHost, effects_shown: bool) {
-        let Some(me) = host.local_player().map(|p| p.entity()) else { return };
+        let Some(player) = host.local_player() else { return };
+        let me = player.entity();
         let session = host.client_session();
         let local = session.client_server().is_some_and(|s| s.integrated_local);
         self.world.ping = session.client_latency().filter(|_| !local);
@@ -39,6 +44,12 @@ impl Reader {
             self.world.time = level.day_time(host).unwrap_or(self.world.time);
             self.world.biome = level.client_biome(host, self.world.pos).map(|id| self.name(host, "biome", &id));
         }
+        self.world.death = player.last_death_location(host).map(|at| {
+            let pos = at.pos();
+            At { pos: [pos.x, pos.y, pos.z], dimension: at.dimension().to_string() }
+        });
+        self.world.food = self.food(host, player);
+        self.world.dead = host.living(me).and_then(|me| me.health(host)).is_some_and(|h| h <= 0.);
         let Some(me) = host.living(me) else { return };
         self.stacks.clear();
         self.world.gear.clear();
@@ -66,6 +77,26 @@ impl Reader {
         // The game draws good effects in a first row of icons and the others in a second.
         self.world.icons = if effects_shown { 0. } else if bad { 52. } else if good { 26. } else { 0. };
     }
+    /// `None` while the game shows no food bar: in creative, as a spectator, or on a mount with hearts.
+    fn food(&self, host: &dyn ClientHost, player: PlayerRef) -> Option<Food> {
+        if !matches!(player.game_mode(host)?, GameMode::Survival | GameMode::Adventure) {
+            return None;
+        }
+        if let Some(mount) = player.entity().vehicle(host).and_then(|v| v.kind(host)) {
+            let kind = mount.id(host).to_string();
+            if !["boat", "raft", "minecart"].iter().any(|k| kind.contains(k)) {
+                return None;
+            }
+        }
+        let now = player.food(host)?;
+        let me = host.living(player.entity());
+        let held = [EquipmentSlot::MainHand, EquipmentSlot::OffHand].into_iter().filter_map(|s| me?.equipment(host, s));
+        let gain = held.filter_map(|s| meal(host, &s)).find(|m| player.can_eat(host, m.2) == Some(true)).map(|(nutrition, saturation, _)| {
+            let level = (now.level + nutrition).min(20);
+            (level, (now.saturation + saturation).min(level as f32))
+        });
+        Some(Food { level: now.level, saturation: now.saturation, gain })
+    }
     fn name(&mut self, host: &dyn ClientHost, kind: &str, id: &str) -> String {
         let key = format!("{kind}.{}", id.replace([':', '/'], "."));
         if let Some(name) = self.names.get(&key) {
@@ -80,21 +111,39 @@ impl Reader {
         self.names.clear();
     }
 }
-/// `mymod:deep_dark` as "Deep dark", for things without a translation.
-fn plain(id: &str) -> String {
-    let words = id.rsplit([':', '/']).next().unwrap_or(id).replace('_', " ");
-    let mut chars = words.chars();
-    chars.next().map_or_else(String::new, |c| c.to_uppercase().chain(chars).collect())
+/// Nutrition, saturation and whether it can always be eaten, for a stack that is food.
+fn meal(host: &dyn ClientHost, stack: &ItemStack) -> Option<(i32, f32, bool)> {
+    const FOOD: &str = "minecraft:food";
+    let own = stack.components().and_then(|c| c.as_nbt().get(&JavaString::from(FOOD))).cloned();
+    let Tag::Compound(food) = own.or_else(|| host.item_default_component(stack.item(), FOOD))? else { return None };
+    let number = |key: &str| match food.get(&JavaString::from(key)) {
+        Some(Tag::Byte(n)) => f64::from(*n),
+        Some(Tag::Short(n)) => f64::from(*n),
+        Some(Tag::Int(n)) => f64::from(*n),
+        Some(Tag::Long(n)) => *n as f64,
+        Some(Tag::Float(bits)) => f64::from(f32::from_bits(*bits)),
+        Some(Tag::Double(bits)) => f64::from_bits(*bits),
+        _ => 0.,
+    };
+    Some((number("nutrition") as i32, number("saturation") as f32, number("can_always_eat") != 0.))
+}
+/// What tells this world or server from every other one.
+pub fn world_id(host: &dyn ClientHost) -> Option<String> {
+    let server = host.client_session().client_server()?;
+    match (server.save_folder, server.address) {
+        (Some(folder), _) => Some(format!("world {folder}")),
+        (None, Some(address)) => Some(server_id(&address)),
+        // An invite from a friend has no address to show.
+        (None, None) => Some("friend".into()),
+    }
 }
 /// What is printed on a key: "Right Shift", "M".
 pub fn key_name(host: &dyn ClientHost, key: &str) -> String {
-    host.translate(key).unwrap_or_else(|| {
-        let last = key.rsplit('.').next().unwrap_or(key);
-        if last.len() == 1 { last.to_uppercase() } else { plain(last) }
-    })
+    host.translate(key).unwrap_or_else(|| key_label(key))
 }
 
 pub struct Screen<'a> {
+    pub host: &'a dyn ClientHost,
     pub draw: &'a mut dyn DrawContext,
     pub stacks: &'a [ItemStack],
 }
@@ -127,6 +176,10 @@ impl Canvas for Screen<'_> {
     }
     fn unclip(&mut self) {
         let _ = self.draw.pop_clip();
+    }
+    fn project(&self, at: [f64; 3]) -> Option<[f32; 2]> {
+        let ([x, y, _], [w, h]) = (self.host.project(at)?, self.draw.size());
+        Some([(x + 1.) / 2. * w, (1. - y) / 2. * h])
     }
 }
 

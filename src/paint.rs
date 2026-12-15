@@ -28,6 +28,8 @@ pub trait Canvas {
     fn gear(&mut self, n: usize, at: [f32; 2], size: f32);
     fn clip(&mut self, rect: [f32; 4]);
     fn unclip(&mut self);
+    /// Where a point in the world is on screen, unless it is behind the player.
+    fn project(&self, at: [f64; 3]) -> Option<[f32; 2]>;
 }
 
 pub fn mix(a: u32, b: u32, t: f32) -> u32 {
@@ -122,6 +124,14 @@ impl Pointer {
         self.seen = self.at;
         (self.hit, self.up, self.wheel) = (false, false, 0.);
     }
+    /// A press landed this frame and nothing has taken it yet.
+    pub fn clicked(&self) -> bool {
+        self.hit
+    }
+    /// Nothing is under the mouse.
+    pub fn idle(&self) -> bool {
+        self.hot == 0
+    }
     /// Now or a frame ago: what is under the mouse is only known the frame after it moved.
     pub fn moved(&self) -> bool {
         self.at != self.seen || self.seen != self.older
@@ -147,6 +157,9 @@ pub struct Painter<'a> {
 impl<'a> Painter<'a> {
     pub fn new(canvas: &'a mut dyn Canvas, m: &'a mut Motion, ptr: &'a mut Pointer, px: f32, [w, h]: [f32; 2]) -> Self {
         Self { canvas, m, ptr, px, w, h, t: Frame { x: 0., y: 0., scale: 1., alpha: 1. }, frames: Vec::new(), clips: Vec::new() }
+    }
+    pub fn project(&self, at: [f64; 3]) -> Option<[f32; 2]> {
+        self.canvas.project(at).map(|p| p.map(|v| self.snap(v)))
     }
     fn snap(&self, v: f32) -> f32 {
         (v * self.px).round() / self.px
@@ -330,6 +343,11 @@ pub mod fake {
         }
         fn unclip(&mut self) {
             self.depth -= 1;
+        }
+        /// Looks along x from -1796.5, 72.6, 799.5 onto 960 by 540.
+        fn project(&self, [x, y, z]: [f64; 3]) -> Option<[f32; 2]> {
+            let depth = x + 1796.5;
+            (depth > 0.1).then(|| [480. + ((z - 799.5) / depth * 400.) as f32, 270. - ((y - 72.6) / depth * 400.) as f32])
         }
     }
 }

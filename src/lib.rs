@@ -6,20 +6,21 @@ mod game;
 mod motion;
 mod paint;
 mod sky;
+mod spots;
 
 use app::{Act, App};
 use doc::Doc;
+use features::{KEYS, MARK_KEY, MENU_KEY, ZOOM_KEY};
 use game::{Reader, Screen};
 use mod_api::*;
 use motion::Motion;
-use paint::{AWAY, Painter, Pointer};
+use paint::{AWAY, INKS, Painter, Pointer};
+use spots::Book;
 use std::cell::{Cell, RefCell};
 use std::{fs, path::PathBuf, time::Instant};
 
 const ID: &str = "daybreak";
-const MENU: &str = "menu";
 const HUD: &str = "daybreak:hud";
-const DEFAULT_KEY: &str = "key.keyboard.right.shift";
 
 struct Day {
     app: App,
@@ -28,6 +29,11 @@ struct Day {
     reader: Reader,
     last: Option<Instant>,
     file: PathBuf,
+    /// This world's waypoints; `None` until we know which world it is.
+    book: Option<PathBuf>,
+    /// The world `book` belongs to.
+    world: String,
+    /// The key that opens the menu.
     key: String,
     /// Our screen was open last frame.
     open: bool,
@@ -54,19 +60,42 @@ impl Day {
         let doc = saved.as_deref().map(Doc::read).unwrap_or_default();
         let mut day = Self {
             app: App::new(doc, saved.is_none()), motion: Motion::default(), mouse: Pointer::default(), reader: Reader::default(),
-            last: None, file, key: String::new(), open: false, settled: 0,
+            last: None, file, book: None, world: String::new(), key: String::new(), open: false, settled: 0,
         };
-        day.read_key(host);
+        day.read_keys(host);
         day
     }
-    fn read_key(&mut self, host: &dyn ClientHost) {
-        self.key = host.mod_key(ID, MENU).map_or_else(|| DEFAULT_KEY.to_owned(), |k| k.0);
-        self.app.key_label = game::key_name(host, &self.key);
-        self.app.key_changed = self.key != DEFAULT_KEY;
+    fn read_keys(&mut self, host: &dyn ClientHost) {
+        for (key, cap) in KEYS.iter().zip(&mut self.app.keys) {
+            let now = host.mod_key(ID, key.id).map_or_else(|| key.default.to_owned(), |k| k.0);
+            (cap.label, cap.changed) = (game::key_name(host, &now), now != key.default);
+            if key.id == KEYS[MENU_KEY].id {
+                self.key = now;
+            }
+        }
+    }
+    /// Opens this world's waypoints, as soon as the game says it is another world than before. Asking every time
+    /// means the marks of one world can never end up in the file of the next.
+    fn find_book(&mut self, host: &dyn ClientHost) {
+        let Some(world) = game::world_id(host).filter(|w| *w != self.world) else { return };
+        if self.book.is_some() {
+            self.save();
+        }
+        let file = spots::file(&host.instance_dir().join("sunrise-mod-data").join(ID), &world);
+        self.app.enter(Book::read(&spots::read_any(&file), INKS.len()));
+        (self.book, self.world) = (Some(file), world);
     }
     fn save(&self) {
         if let Err(e) = self.app.doc.save(&self.file) {
             eprintln!("[daybreak] could not save {}: {e}", self.file.display());
+        }
+        let Some(file) = &self.book else { return };
+        // A world without waypoints leaves no file behind.
+        if self.app.book == Book::default() && !file.exists() {
+            return;
+        }
+        if let Err(e) = spots::write_whole(file, &self.app.book.write()) {
+            eprintln!("[daybreak] could not save {}: {e}", file.display());
         }
     }
     fn draw(&mut self, host: &dyn ClientHost, draw: &mut dyn DrawContext, mouse: [f32; 2]) {
@@ -79,7 +108,7 @@ impl Day {
         self.mouse.begin(mouse);
         let size = draw.size();
         let px = host.gui_scale().unwrap_or(2).max(1) as f32;
-        let mut screen = Screen { draw, stacks: &self.reader.stacks };
+        let mut screen = Screen { host, draw, stacks: &self.reader.stacks };
         self.app.frame(&mut Painter::new(&mut screen, &mut self.motion, &mut self.mouse, px, size), &self.reader.world);
         self.mouse.end();
         let mut sounds = std::mem::take(&mut self.app.sounds);
@@ -96,7 +125,9 @@ struct Daybreak;
 #[mod_api::sunrise_mod]
 impl Hooks for Daybreak {
     fn register(&self, r: &mut dyn Registrar, _: &RegistrationContext) {
-        r.register_key_mapping(KeyRegistration::new(MENU, DEFAULT_KEY).label("daybreak.key.menu"));
+        for key in &KEYS {
+            r.register_key_mapping(KeyRegistration::new(key.id, key.default).label(key.label));
+        }
     }
     fn register_gui_layers(&self, _: &RegistrationContext, e: &mut RegisterGuiLayersEvent<'_>) {
         e.layers.push(GuiLayer { id: HUD.into(), placement: GuiLayerPlacement::AboveAll });
@@ -110,16 +141,30 @@ impl Hooks for Daybreak {
             d.reader.forget_names();
         });
     }
+    fn client_player_logging_out(&self, _: &mut dyn ClientHost, _: &mut ClientPlayerLoggingOutEvent) {
+        with(|d| {
+            if !d.app.welcome {
+                d.save();
+            }
+            (d.book, d.world) = (None, String::new());
+        });
+    }
     fn client_tick_post(&self, host: &mut dyn ClientHost, _: &mut ClientTickPostEvent) {
         with(|d| {
             let shown = d.app.doc.on[features::EFFECTS];
             d.reader.tick(host, shown);
+            d.find_book(host);
+            if d.book.is_some() {
+                d.app.tick(&d.reader.world);
+            }
         });
     }
 
     /// Opening, closing and binding need the game itself, so they wait for this moment and never happen while `DAY` is borrowed.
-    fn render_frame_pre(&self, host: &mut dyn ClientHost, _: &mut RenderFramePreEvent) {
-        let pressed = host.consume_click(ID, MENU);
+    fn render_frame_pre(&self, host: &mut dyn ClientHost, e: &mut RenderFramePreEvent) {
+        let pressed = host.consume_click(ID, KEYS[MENU_KEY].id);
+        let mark = host.consume_click(ID, KEYS[MARK_KEY].id);
+        let zoom = host.is_down(ID, KEYS[ZOOM_KEY].id);
         let playing = host.playing() && host.local_player().is_some();
         let open = ours(host);
         // The game's folder cannot be read before there is a world.
@@ -128,6 +173,13 @@ impl Hooks for Daybreak {
             DAY.set(Some(day));
         }
         let Some((want, acts)) = with(|d| {
+            d.app.look(e.elapsed.as_secs_f32(), zoom && playing);
+            if mark && playing {
+                d.find_book(host);
+                if d.book.is_some() {
+                    d.app.mark(&d.reader.world);
+                }
+            }
             if d.open && !open {
                 d.mouse.drop_all();
                 d.app.closed();
@@ -145,27 +197,38 @@ impl Hooks for Daybreak {
                 Act::Save => {
                     with(|d| d.save());
                 }
-                Act::Bind(key) => {
-                    let done = host.set_mod_key(ID, MENU, &key, ClientModifiers::default());
+                Act::Bind(k, key) => {
+                    let done = host.set_mod_key(ID, KEYS[k].id, &key, ClientModifiers::default());
                     if let Err(e) = done {
                         eprintln!("[daybreak] could not bind {key}: {e:?}");
                     }
-                    with(|d| d.read_key(host));
+                    with(|d| d.read_keys(host));
                 }
-                Act::ResetKey => {
-                    let _ = host.reset_mod_key(ID, MENU);
-                    with(|d| d.read_key(host));
+                Act::ResetKey(k) => {
+                    let _ = host.reset_mod_key(ID, KEYS[k].id);
+                    with(|d| d.read_keys(host));
                 }
             }
         }
         if want && host.mod_screen_open(ID) {
             with(|d| {
-                d.read_key(host);
+                d.read_keys(host);
                 d.mouse.drop_all();
                 d.open = true;
                 d.app.opened();
             });
         }
+    }
+
+    fn compute_fov(&self, _: &dyn ClientHost, e: &mut ComputeFovEvent) {
+        with(|d| e.degrees = d.app.fov(e.degrees));
+    }
+    fn calculate_player_turn(&self, _: &dyn ClientHost, e: &mut CalculatePlayerTurnEvent) {
+        with(|d| e.mouse_sensitivity = d.app.sensitivity(e.mouse_sensitivity));
+    }
+    fn mouse_scrolling(&self, host: &mut dyn ClientHost, e: &mut MouseScrollingEvent) -> Flow {
+        let held = host.is_down(ID, KEYS[ZOOM_KEY].id) && e.scroll[1] != 0.;
+        if held && with(|d| d.app.doc.on[features::ZOOM].then(|| d.app.zoom_by(e.scroll[1] > 0.))).flatten().is_some() { Flow::Cancel } else { Flow::Continue }
     }
 
     fn gui_layer_pre(&self, _: &dyn ClientHost, e: &mut GuiLayerPreEvent<'_>) -> Flow {
@@ -202,9 +265,13 @@ impl Hooks for Daybreak {
         if !ours(host) {
             return Flow::Continue;
         }
-        if e.button == 0 {
-            with(|d| d.mouse.press(e.screen.mouse));
-        }
+        with(|d| match e.button {
+            0 => d.mouse.press(e.screen.mouse),
+            // While a key is asked for, the other mouse buttons count as keys.
+            1 => d.app.bind("key.mouse.right"),
+            2 => d.app.bind("key.mouse.middle"),
+            n => d.app.bind(&format!("key.mouse.{}", n + 1)),
+        });
         Flow::Cancel
     }
     fn screen_mouse_button_released_pre(&self, host: &dyn ClientHost, e: &mut ScreenMouseButtonReleasedPreEvent<'_>) -> Flow {

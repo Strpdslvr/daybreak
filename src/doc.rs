@@ -1,6 +1,9 @@
 //! The player's choices: values, undo, and the file they live in. No game calls.
 use crate::features::{COUNT, FEATURES, Kind, MAX_OPTS, Place};
-use std::{fmt::Write, fs, io, path::Path};
+use std::{fmt::Write, io, path::Path};
+
+/// Goes up when a version brings something worth a hint.
+pub const NEWS: u8 = 2;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Doc {
@@ -9,10 +12,12 @@ pub struct Doc {
     pub place: [Place; COUNT],
     /// The player has moved something, so the hint has done its job.
     pub moved: bool,
+    /// The last `NEWS` the player was told about.
+    pub seen: u8,
 }
 impl Default for Doc {
     fn default() -> Self {
-        let mut doc = Self { on: [false; COUNT], val: [[0; MAX_OPTS]; COUNT], place: [FEATURES[0].place; COUNT], moved: false };
+        let mut doc = Self { on: [false; COUNT], val: [[0; MAX_OPTS]; COUNT], place: [FEATURES[0].place; COUNT], moved: false, seen: NEWS };
         for (i, f) in FEATURES.iter().enumerate() {
             doc.on[i] = f.on;
             doc.reset(i);
@@ -40,14 +45,14 @@ impl Doc {
     }
     pub fn write(&self) -> String {
         let mut out = String::from("# Daybreak settings. Change them in game: press Right Shift.\n");
-        let _ = writeln!(out, "moved={}", u8::from(self.moved));
+        let _ = writeln!(out, "moved={}\nseen={}", u8::from(self.moved), self.seen);
         for (i, f) in FEATURES.iter().enumerate() {
             if !f.fixed {
                 let Place { anchor: [a, b], offset: [x, y] } = self.place[i];
                 let _ = writeln!(out, "{}.on={}\n{}.place={a} {b} {x} {y}", f.key, u8::from(self.on[i]), f.key);
             }
             for (o, v) in f.opts.iter().zip(self.val[i]) {
-                if !matches!(o.kind, Kind::Presets | Kind::MenuKey) {
+                if o.kind.stored() {
                     let _ = writeln!(out, "{}.{}={v}", f.key, o.key);
                 }
             }
@@ -56,11 +61,15 @@ impl Doc {
     }
     /// Reads what it understands and keeps the default for the rest, so an old, new or hand-edited file still loads.
     pub fn read(text: &str) -> Self {
-        let mut doc = Self::default();
+        // Files from before 0.2 do not say.
+        let mut doc = Self { seen: 1, ..Self::default() };
         for (key, value) in text.lines().filter_map(|l| l.split_once('=')) {
             let value = value.trim();
             if key == "moved" {
                 doc.moved = value == "1";
+            }
+            if key == "seen" {
+                doc.seen = value.parse().unwrap_or(NEWS);
             }
             let Some((f, key)) = key.trim().split_once('.') else { continue };
             let Some(i) = FEATURES.iter().position(|k| k.key == f) else { continue };
@@ -80,7 +89,7 @@ impl Doc {
                         Kind::Pick(items) => (0..items.len() as i16).contains(&v),
                         Kind::Range { min, max, step, .. } => (min..=max).contains(&v) && (v - min) % step == 0,
                         Kind::Ink => (0..crate::paint::INKS.len() as i16).contains(&v),
-                        Kind::MenuKey | Kind::Presets => false,
+                        Kind::Key(_) | Kind::Presets | Kind::Spots | Kind::Death => false,
                     };
                     if ok {
                         doc.val[i][n] = v;
@@ -90,14 +99,8 @@ impl Doc {
         }
         doc
     }
-    /// Writes beside the file first, so a crash never leaves half of it.
     pub fn save(&self, path: &Path) -> io::Result<()> {
-        if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir)?;
-        }
-        let part = path.with_extension("part");
-        fs::write(&part, self.write())?;
-        fs::rename(part, path)
+        crate::spots::write_whole(path, &self.write())
     }
 }
 
@@ -117,9 +120,17 @@ mod tests {
     #[test]
     fn a_broken_file_never_breaks_the_mod() {
         let text = "gear.warn=9999\ngear.warn=3\ncoords.ink=-4\ncoords.place=7 0 NaN\nnope.on=1\nclock.on\n=\nmenu.on=0\nclock.size=2";
-        let mut want = Doc::default();
+        let mut want = Doc { seen: 1, ..Doc::default() };
         want.val[CLOCK][4] = 2;
         assert_eq!(Doc::read(text), want);
+    }
+    #[test]
+    fn settings_from_0_1_gain_the_new_features_and_keep_the_old_choices() {
+        let doc = Doc::read("moved=1\ncoords.on=0\ncoords.place=0 0 6 6\nclock.h24=1\nmenu.blur=3\n");
+        assert!(!doc.on[COORDS] && doc.is(CLOCK, "h24") && doc.moved && doc.get(SETTINGS, "blur") == 3);
+        assert!(doc.on[HUNGER] && doc.on[SPOTS] && doc.on[DEATH] && doc.on[ZOOM]);
+        assert!(doc.seen < NEWS);
+        assert_eq!(Doc::read(&Doc::default().write()).seen, NEWS);
     }
     #[test]
     fn reset_is_offered_only_after_a_change() {

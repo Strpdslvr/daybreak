@@ -54,6 +54,21 @@ fn corners(p: &mut Painter, [x, y, w, h]: [f32; 4], c: u32, a: f32) {
         p.fill(if right { cx - 1. } else { cx }, if low { cy - 5. } else { cy + 1. }, 1., 4., c, a);
     }
 }
+const SKULL: &[&str] = &[".#####.", "#######", "#..#..#", "#######", ".##.##.", ".#.#.#."];
+/// A waypoint's diamond, centred, with a light upper half.
+fn gem(p: &mut Painter, x: f32, y: f32, c: u32, a: f32, lit: f32) {
+    let rows = [1., 3., 5., 7., 5., 3., 1.];
+    for (i, n) in rows.into_iter().enumerate() {
+        p.fill(x - n / 2. - 0.5, y - 4. + i as f32, n + 1., 2., INK, a * 0.55);
+    }
+    for (i, n) in rows.into_iter().enumerate() {
+        p.fill(x - n / 2., y - 3.5 + i as f32, n, 1., if i < 3 { mix(c, 0xFF_FFFF, 0.35) } else { c }, a);
+    }
+    p.fill(x - 0.5, y - 0.5, 1., 1., 0xFF_FFFF, lit * a);
+}
+fn metres(d: f64) -> String {
+    format!("{} m", d.round() as i64)
+}
 fn part(of: Id, what: &str) -> Id {
     nth(of, id(what) as usize)
 }
@@ -171,7 +186,7 @@ impl App {
             }
         }
         if z.up {
-            self.remember(self.before);
+            self.remember(self.before, self.book.clone());
         }
         let to = f32::from(self.doc.val[f][o] - min) / span;
         let t = p.m.spring(part(cid, "t"), to, if z.held { 14. } else { 7. }, 0.85);
@@ -203,23 +218,24 @@ impl App {
             }
         }
     }
-    fn keycap(&mut self, p: &mut Painter, rid: Id, right: f32) {
-        let label = if self.binding { "Press a key".to_owned() } else { self.key_label.clone() };
+    fn keycap(&mut self, p: &mut Painter, rid: Id, right: f32, k: usize) {
+        let asking = self.binding == Some(k);
+        let label = if asking { "Press a key".to_owned() } else { self.keys[k].label.clone() };
         let (cid, tw) = (nth(rid, 0), p.width(&label));
         let w = p.m.spring(part(cid, "w"), tw + 14., 7., 0.8);
         let x = right - w;
         let z = p.zone(cid, x, -2., w, 17.);
         let h = p.m.ease(part(cid, "h"), f32::from(u8::from(z.hover)), 24.);
-        let down = p.m.spring(part(cid, "d"), f32::from(u8::from(z.held || self.binding)), 10., 0.55) * 2.;
+        let down = p.m.spring(part(cid, "d"), f32::from(u8::from(z.held || asking)), 10., 0.55) * 2.;
         p.plate(x, 1., w, 14., INK, 1.);
-        p.plate(x, down - 1., w, 14., if self.binding { AMBER } else { mix(DUSK, LINE, h) }, 1.);
-        if !self.binding {
+        p.plate(x, down - 1., w, 14., if asking { AMBER } else { mix(DUSK, LINE, h) }, 1.);
+        if !asking {
             p.fill(x + 1., down - 1., w - 2., 1., LINE, 0.9);
         }
-        let c = if self.binding { INK } else { SNOW };
+        let c = if asking { INK } else { SNOW };
         p.clip(x + 2., -2., w - 4., 19., |p| p.text(&label, x + w / 2. - tw / 2., 2. + down, c, 1.));
         if z.hit {
-            self.binding = !self.binding;
+            self.binding = (!asking).then_some(k);
             self.play(Snd::Click);
         }
     }
@@ -342,10 +358,11 @@ impl App {
         self.scrollbar(p, w, h, y + 4., scroll);
         self.row_hover = hover;
     }
-    fn detail(&mut self, p: &mut Painter, w: f32, h: f32) {
+    fn detail(&mut self, p: &mut Painter, world: &World, w: f32, h: f32) {
         let i = self.sel;
         let (f, right, fid) = (&FEATURES[i], w - 12., nth(OPT, i));
-        let reset = self.doc.changed(i) || (i == SETTINGS && self.key_changed);
+        let keys: Vec<usize> = f.opts.iter().filter_map(|o| if let Kind::Key(k) = o.kind { Some(k) } else { None }).filter(|&k| self.keys[k].changed).collect();
+        let reset = self.doc.changed(i) || !keys.is_empty();
         let buttons = p.m.spring(id("buttons"), f32::from(u8::from(reset || !self.undo.is_empty())), 6., 0.9);
         let foot = h - 2. - 19. * buttons.clamp(0., 1.);
         let mut rows = Rows { n: 0., y: 10., t: self.sel_t, dir: self.dir };
@@ -373,6 +390,17 @@ impl App {
             rows.end(p, lines.len() as f32 * 10. + 9.);
             for (n, o) in f.opts.iter().enumerate() {
                 let rid = nth(fid, n + 1);
+                match o.kind {
+                    Kind::Spots => {
+                        self.spot_rows(p, &mut rows, world, w);
+                        continue;
+                    }
+                    Kind::Death => {
+                        self.death_rows(p, &mut rows, world, w);
+                        continue;
+                    }
+                    _ => {}
+                }
                 rows.start(p);
                 let height = self.option(p, rid, i, n, o, w);
                 rows.end(p, height);
@@ -389,9 +417,7 @@ impl App {
         let x = right + 4. - p.width(&label) - 12.;
         if self.button(p, part(fid, "reset"), x, h - 19., &label, reset, Look::default()).1 {
             self.change(|d| d.reset(i));
-            if i == SETTINGS && self.key_changed {
-                self.acts.push(Act::ResetKey);
-            }
+            self.acts.extend(keys.into_iter().map(Act::ResetKey));
             self.play(Snd::Off);
         }
     }
@@ -421,7 +447,7 @@ impl App {
         let need = match o.kind {
             Kind::Toggle => 20.,
             Kind::Ink => 84.,
-            Kind::MenuKey => p.width(&self.key_label) + 14.,
+            Kind::Key(k) => p.width(&self.keys[k].label) + 14.,
             Kind::Pick(items) => items.iter().map(|i| p.width(i) + 12.).sum(),
             _ => 46. + room,
         };
@@ -444,21 +470,21 @@ impl App {
             }
             Kind::Pick(items) => self.choices(p, rid, edge, items, f, n),
             Kind::Ink => self.inks(p, rid, edge, f, n),
-            Kind::MenuKey => self.keycap(p, rid, edge),
+            Kind::Key(k) => self.keycap(p, rid, edge, k),
             Kind::Range { min, max, step, .. } => {
                 let sw = if under { right - room - 14. } else { (right - room - 20. - label).min(80.) };
                 let held = p.ptr.active == nth(rid, 0);
                 p.text(&value, right - p.width(&value), 4., if held { AMBER } else { SNOW }, 1.);
                 self.slider(p, rid, right - room, sw, [min, max, step], f, n);
             }
-            Kind::Presets => {}
+            Kind::Presets | Kind::Spots | Kind::Death => {}
         }
         p.pop();
         if under { 32. } else { 19. }
     }
     /// Switches flip one after another, so you can see what changed.
     pub(super) fn start_from(&mut self, preset: usize) {
-        self.undo.push(self.doc);
+        self.undo.push((self.doc, self.book.clone()));
         self.jobs = (0..COUNT).filter(|&i| self.doc.on[i] != PRESETS[preset].on[i]).enumerate().map(|(n, i)| (n as f32 * 0.06, i, PRESETS[preset].on[i])).collect();
         self.play(Snd::Click);
     }
@@ -467,7 +493,7 @@ impl App {
             return;
         }
         let w = (p.w * 0.46).round().clamp(304., 392.).min(p.w - 8.);
-        let h = (p.h * 0.54).clamp(190., 236.).round().min(p.h - 16.);
+        let h = (p.h * 0.54).clamp(190., 256.).round().min(p.h - 16.);
         let (x, y) = (((p.w - w) / 2.).round(), ((p.h - h) / 2. - 8.).round().max(4.));
         let time = world.time.rem_euclid(24000) as f32;
         // Title and body both need the whole menu, one after the other.
@@ -479,7 +505,7 @@ impl App {
                 let mut this = this.borrow_mut();
                 this.list(p, LIST, h);
                 p.shift(LIST, 0.);
-                this.detail(p, w - LIST, h);
+                this.detail(p, world, w - LIST, h);
                 p.pop();
             },
             |p, a| this.borrow_mut().title(p, a, w, time),
@@ -519,6 +545,103 @@ impl App {
                 self.play(Snd::Click);
             }
         }
+    }
+
+    /// The waypoints: click a diamond for its next colour, a name to change it.
+    fn spot_rows(&mut self, p: &mut Painter, rows: &mut Rows, world: &World, w: f32) {
+        let right = w - 12.;
+        if self.book.spots.is_empty() {
+            rows.start(p);
+            let lines = p.wrap("No waypoints in this world yet. Stand somewhere worth finding again, then mark it.", w - 24.);
+            for (n, line) in lines.iter().enumerate() {
+                p.text(line, 12., n as f32 * 10., SNOW, 0.85);
+            }
+            rows.end(p, lines.len() as f32 * 10. + 4.);
+        }
+        for n in 0..self.book.spots.len() {
+            let Some(spot) = self.book.spots.get(n).cloned() else { break };
+            let sid = nth(id("spot"), spot.id);
+            let naming = self.naming.as_ref().filter(|e| e.0 == spot.id).map(|e| e.1.clone());
+            rows.start(p);
+            let over = p.ptr.active == 0 && p.inside(8., -2., w - 16., 16.);
+            if over {
+                self.spot_hover = Some(spot.id);
+            }
+            let e = p.m.ease(part(sid, "h"), f32::from(u8::from(over && naming.is_none())), 26.);
+            let pop = p.m.spring_from(part(sid, "pop"), 1., 5., 0.6, 0.);
+            p.shift(0., (1. - pop) * -5.);
+            p.plate(8., -2., w - 16., 16., DUSK, e * 0.8);
+            let z = p.zone(part(sid, "gem"), 8., -2., 15., 16.);
+            let g = p.m.spring(part(sid, "gem-h"), f32::from(u8::from(z.hover)), 8., 0.4);
+            gem(p, 16., 6. - g * 1.5, INKS[usize::from(spot.ink) % INKS.len()], 1., e);
+            if z.hit {
+                self.change_book(|b| b.spots[n].ink = (spot.ink + 1) % INKS.len() as u8);
+                self.play(Snd::Click);
+                p.m.kick(part(sid, "gem-h"), -16.);
+            }
+            if let Some(name) = naming {
+                let z = p.zone(part(sid, "field"), 22., -2., w - 30., 16.);
+                self.kept |= z.hit;
+                p.plate(22., -2., w - 30., 16., INK, 1.);
+                p.text(&name, 26., 2., SNOW, 1.);
+                let caret = if p.m.now * 1.8 % 2. < 1.2 || self.typed < 0.4 { 1. } else { 0. };
+                let cx = p.m.spring(part(sid, "caret"), if name.is_empty() { 0. } else { p.width(&name) + 1. }, 12., 0.9);
+                p.fill(26. + cx, 1., 1., 9., AMBER, caret);
+                if name.is_empty() {
+                    p.text(&spot.name, 29., 2., ASH, 0.6);
+                }
+            } else {
+                let cut = right - 48.;
+                let z = p.zone(part(sid, "name"), 23., -2., cut - 23., 16.);
+                let u = p.m.ease(part(sid, "name-h"), f32::from(u8::from(z.hover)), 26.);
+                p.clip(23., -3., cut - 23., 18., |p| {
+                    p.text(&spot.name, 26., 2., SNOW, 1.);
+                    p.fill(26., 11., p.width(&spot.name) * u, 1., LINE, 1.);
+                });
+                if z.hit {
+                    self.finish_naming();
+                    (self.naming, self.kept, self.typed) = (Some((spot.id, spot.name.clone())), true, 0.);
+                    self.play(Snd::Click);
+                }
+                let far = spot.at.distance(world.eye, &world.dimension).map_or_else(|| dimension_name(&spot.at.dimension), |d| if d < 2.5 { "Here".into() } else { metres(d) });
+                p.text(&far, right - 4. - p.width(&far), 2., ASH, 1. - e);
+                let z = p.zone(part(sid, "remove"), cut, -2., 48., 16.);
+                let k = p.m.ease(part(sid, "remove-h"), f32::from(u8::from(z.hover)), 26.);
+                p.text("Remove", right - 4. - p.width("Remove"), 2., mix(ASH, EMBER, k), e);
+                if z.hit {
+                    self.change_book(|b| _ = b.spots.remove(n));
+                    self.play(Snd::Off);
+                }
+            }
+            p.pop();
+            rows.end(p, 16.);
+        }
+        rows.start(p);
+        if self.button(p, id("mark"), 12., 4., "Mark this spot", true, Look { fill: true, ..Look::default() }).1 {
+            self.want_mark = true;
+        }
+        rows.end(p, 26.);
+    }
+    fn death_rows(&mut self, p: &mut Painter, rows: &mut Rows, world: &World, w: f32) {
+        rows.start(p);
+        let found = self.death(world).cloned();
+        let Some(at) = found else {
+            p.text("Nothing to go back for.", 12., 0., SNOW, 0.85);
+            rows.end(p, 15.);
+            return;
+        };
+        let [x, y, z] = at.pos;
+        let far = at.distance(world.eye, &world.dimension).map_or_else(|| format!("in the {}", dimension_name(&at.dimension)), |d| format!("{} away", metres(d)));
+        p.bits(12., 1., SKULL, EMBER, 1.);
+        p.text(&format!("{x} {y} {z}"), 24., 0., SNOW, 1.);
+        p.text(&far, w - 12. - p.width(&far), 0., ASH, 1.);
+        rows.end(p, 13.);
+        rows.start(p);
+        if self.button(p, id("forget"), 12., 0., "Remove the mark", true, Look { plain: true, ..Look::default() }).1 {
+            self.change_book(|b| b.settled = Some(at));
+            self.play(Snd::Off);
+        }
+        rows.end(p, 23.);
     }
 
     // ---- First run -----------------------------------------------------------------
@@ -581,6 +704,95 @@ impl App {
                 p.text_at(sky::greeting(time), 14., 12., 2., c, a, shadow);
             },
         );
+    }
+
+    // ---- In the world ------------------------------------------------------------------
+    /// Waypoints and the last death, far ones first so near ones stay on top.
+    pub(super) fn markers(&mut self, p: &mut Painter, world: &World) {
+        let mut all: Vec<(f64, Id, At, String, u32, bool, bool)> = Vec::new();
+        for s in &self.book.spots {
+            if let Some(d) = s.at.distance(world.eye, &world.dimension) {
+                let point = self.spot_hover == Some(s.id) || self.row_hover == Some(SPOTS);
+                all.push((d, nth(id("marker"), s.id), s.at.clone(), s.name.clone(), INKS[usize::from(s.ink) % INKS.len()], false, point));
+            }
+        }
+        if let Some((d, at)) = self.death(world).and_then(|at| Some((at.distance(world.eye, &world.dimension)?, at.clone()))) {
+            all.push((d, id("grave"), at, "You died here".into(), EMBER, true, self.row_hover == Some(DEATH) || self.sel == DEATH && self.open));
+        }
+        all.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let middle = [p.w / 2., p.h / 2.];
+        // With the menu open you look with the mouse, as long as it is not on something.
+        let look = if self.open || self.card { if p.ptr.idle() { p.ptr.at } else { AWAY } } else { middle };
+        let place = |p: &Painter, at: &At| {
+            let [x, y, z] = at.pos.map(f64::from);
+            p.project([x + 0.5, y + 1.3, z + 0.5])
+        };
+        // Only the one you look at opens, so names never cover each other.
+        let off = |q: [f32; 2]| (look[0] - q[0]).hypot(look[1] - q[1]);
+        let seen = all.iter().filter(|m| self.shown(if m.5 { DEATH } else { SPOTS }) && m.0 > 2.);
+        let aim = seen.filter_map(|m| Some((off(place(p, &m.2)?), m.1))).filter(|m| m.0 < 24.).min_by(|a, b| a.0.total_cmp(&b.0)).map(|m| m.1);
+        for (d, mid, at, name, c, grave, point) in all {
+            let on = self.shown(if grave { DEATH } else { SPOTS });
+            let v = p.m.spring_from(part(mid, "v"), f32::from(u8::from(on)), 4.5, 0.6, 0.);
+            let Some([x, y]) = place(p, &at) else { continue };
+            // Fades away as you arrive, so it never covers what you came for.
+            let a = v.clamp(0., 1.) * ((d - 1.5) / 3.).clamp(0., 1.) as f32;
+            if a < 0.02 || x < -200. || x > p.w + 8. || y < -20. || y > p.h + 20. {
+                continue;
+            }
+            let want = point || self.doc.get(SPOTS, "names") == 1 || aim == Some(mid);
+            let u = p.m.spring(part(mid, "u"), f32::from(u8::from(want)), 5.5, 0.75);
+            let hop = p.m.spring(part(mid, "hop"), if point { 3. } else { 0. }, 5., 0.4);
+            let far = metres(d);
+            let (nw, fw) = (p.width(&name), p.width(&far));
+            let w = nw + fw + 25.;
+            p.push(x, y - (1. - v) * 26. - hop, 1., a);
+            if u > 0.03 {
+                p.clip(-7., -8., 7. + w * u.clamp(0., 1.), 16., |p| {
+                    p.plate(-6., -7., w, 14., NIGHT, 0.82);
+                    p.text(&name, 8., -3.5, SNOW, u);
+                    p.text(&far, 13. + nw, -3.5, ASH, u);
+                });
+            }
+            if grave {
+                p.bits(-2.5, -2., SKULL, INK, 0.6);
+                p.bits(-3.5, -3., SKULL, c, 1.);
+            } else {
+                gem(p, 0., 0., c, 1., u);
+            }
+            p.pop();
+        }
+    }
+    /// Saturation, as a thin bar over the food the game draws.
+    pub(super) fn hunger(&mut self, p: &mut Painter, world: &World) {
+        let Some(food) = world.food else { return };
+        let shown = if self.shown(HUNGER) { 1. } else if self.row_hover == Some(HUNGER) { 0.55 } else { 0. };
+        let v = p.m.spring_from(id("hunger"), shown, 5., 0.8, 0.);
+        let s = p.m.spring(id("hunger-s"), food.saturation.clamp(0., 20.), 3., 1.);
+        if v < 0.02 {
+            return;
+        }
+        let a = v.clamp(0., 1.);
+        let (right, y) = (p.w / 2. + 91., p.h - 41.);
+        let bar = |s: f32| 81. * s / 20. * a;
+        p.fill(right - 81., y, 81., 1., INK, 0.5 * a);
+        let gain = food.gain.filter(|_| self.doc.is(HUNGER, "preview"));
+        let pulse = 0.35 + 0.35 * (p.m.now * 5.).sin();
+        if let Some((level, saturation)) = gain {
+            p.fill(right - bar(saturation), y, bar(saturation), 1., AMBER, pulse * a);
+            for i in 0..10 {
+                let (have, will) = ((food.level - i * 2).clamp(0, 2), (level - i * 2).clamp(0, 2));
+                if will > have {
+                    let icon = if will == 2 { "gui/sprites/hud/food_full" } else { "gui/sprites/hud/food_half" };
+                    p.texture(icon, 9, right - 9. - i as f32 * 8., p.h - 39., 9., pulse * a, 0xFF_FFFF);
+                }
+            }
+        }
+        p.fill(right - bar(s), y, bar(s), 1., AMBER, a);
+        if self.row_hover == Some(HUNGER) || self.open && self.sel == HUNGER {
+            let c = if self.sel == HUNGER { AMBER } else { SNOW };
+            corners(p, [right - 84., p.h - 44., 87., 17.], c, a);
+        }
     }
 
     // ---- On screen --------------------------------------------------------------------
@@ -842,7 +1054,7 @@ impl App {
         self.doc.place[i] = place;
         self.doc.moved = true;
         self.before.moved = true;
-        self.remember(self.before);
+        self.remember(self.before, self.book.clone());
         self.guide = [None; 2];
         self.play(Snd::Drop);
     }

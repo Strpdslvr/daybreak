@@ -5,9 +5,35 @@ pub enum Kind {
     Pick(&'static [&'static str]),
     Range { min: i16, max: i16, step: i16, unit: &'static str },
     Ink,
-    MenuKey,
+    /// One of `KEYS`.
+    Key(usize),
     Presets,
+    /// The list of waypoints.
+    Spots,
+    /// The last death.
+    Death,
 }
+impl Kind {
+    /// Whether it is a number in the settings file.
+    pub fn stored(&self) -> bool {
+        !matches!(self, Self::Key(_) | Self::Presets | Self::Spots | Self::Death)
+    }
+}
+/// Keys the player can change here or in Controls, which keeps them.
+pub struct Key {
+    pub id: &'static str,
+    pub default: &'static str,
+    /// Its name in Controls, as a translation key.
+    pub label: &'static str,
+}
+pub const MENU_KEY: usize = 0;
+pub const MARK_KEY: usize = 1;
+pub const ZOOM_KEY: usize = 2;
+pub static KEYS: [Key; 3] = [
+    Key { id: "menu", default: "key.keyboard.right.shift", label: "daybreak.key.menu" },
+    Key { id: "mark", default: "key.keyboard.b", label: "daybreak.key.mark" },
+    Key { id: "zoom", default: "key.keyboard.c", label: "daybreak.key.zoom" },
+];
 pub struct Opt {
     pub key: &'static str,
     pub label: &'static str,
@@ -50,9 +76,13 @@ pub const CLOCK: usize = 1;
 pub const SPEED: usize = 2;
 pub const GEAR: usize = 3;
 pub const EFFECTS: usize = 4;
-pub const SETTINGS: usize = 5;
-pub const COUNT: usize = 6;
-/// Features that draw something the player can move.
+pub const HUNGER: usize = 5;
+pub const SPOTS: usize = 6;
+pub const DEATH: usize = 7;
+pub const ZOOM: usize = 8;
+pub const SETTINGS: usize = 9;
+pub const COUNT: usize = 10;
+/// The first ones draw something the player can move.
 pub const ELEMENTS: usize = 5;
 pub const MAX_OPTS: usize = 8;
 
@@ -92,6 +122,38 @@ pub static FEATURES: [Feature; COUNT] = [
         opts: &[Opt { key: "soon", label: "Blink before it ends", kind: Kind::Range { min: 0, max: 30, step: 5, unit: " s" }, default: 10 }, INK, LOOK, SIZE],
     },
     Feature {
+        key: "hunger", group: "On screen", name: "Hidden hunger", icon: "item/golden_carrot", fixed: false, on: true,
+        desc: "A thin bar above your food shows saturation, which runs out first.",
+        words: "saturation food hunger eat appleskin", place: at(0., 0., 0., 0.),
+        opts: &[toggle("preview", "Preview what food gives", true)],
+    },
+    Feature {
+        key: "spots", group: "In the world", name: "Waypoints", icon: "item/ender_eye", fixed: false, on: true,
+        desc: "Mark a spot and find your way back to it. Click a name to change it.",
+        words: "waypoint marker home base map location spot", place: at(0., 0., 0., 0.),
+        opts: &[
+            Opt { key: "list", label: "", kind: Kind::Spots, default: 0 },
+            Opt { key: "names", label: "Show name", kind: Kind::Pick(&["Looking", "Always"]), default: 0 },
+            Opt { key: "key", label: "Shortcut", kind: Kind::Key(MARK_KEY), default: 0 },
+        ],
+    },
+    Feature {
+        key: "death", group: "In the world", name: "Last death", icon: "item/recovery_compass_16", fixed: false, on: true,
+        desc: "Marks where you died until you get your things back.",
+        words: "die died grave items lost death", place: at(0., 0., 0., 0.),
+        opts: &[Opt { key: "where", label: "", kind: Kind::Death, default: 0 }, toggle("clear", "Remove when I get there", true)],
+    },
+    Feature {
+        key: "zoom", group: "View", name: "Zoom", icon: "item/spyglass", fixed: false, on: true,
+        desc: "Hold a key to look closer. Scroll to change how close.",
+        words: "optifine fov spyglass magnify", place: at(0., 0., 0., 0.),
+        opts: &[
+            Opt { key: "key", label: "Hold to zoom", kind: Kind::Key(ZOOM_KEY), default: 0 },
+            Opt { key: "by", label: "How close", kind: Kind::Range { min: 2, max: 10, step: 1, unit: "x" }, default: 4 },
+            toggle("smooth", "Smooth", true),
+        ],
+    },
+    Feature {
         key: "menu", group: "Daybreak", name: "Settings", icon: "block/sunflower_front", fixed: true, on: true,
         desc: "How the menu itself looks and sounds.",
         words: "daybreak preset minimal survival everything sound motion animation blur key menu", place: at(0., 0., 0., 0.),
@@ -100,7 +162,7 @@ pub static FEATURES: [Feature; COUNT] = [
             toggle("sounds", "Menu sounds", true),
             Opt { key: "motion", label: "Motion", kind: Kind::Pick(&["Full", "Less"]), default: 0 },
             Opt { key: "blur", label: "Blur", kind: Kind::Range { min: 0, max: 10, step: 1, unit: "" }, default: 5 },
-            Opt { key: "key", label: "Open the menu", kind: Kind::MenuKey, default: 0 },
+            Opt { key: "key", label: "Open the menu", kind: Kind::Key(MENU_KEY), default: 0 },
         ],
     },
 ];
@@ -112,9 +174,10 @@ pub struct Preset {
     pub icons: &'static [&'static str],
 }
 pub static PRESETS: [Preset; 3] = [
-    Preset { name: "Minimal", desc: "Just where and when", on: [true, true, false, false, false, true], icons: &["item/compass_20", "item/clock_20"] },
-    Preset { name: "Survival", desc: "Adds gear and potion timers", on: [true, true, false, true, true, true], icons: &["item/compass_20", "item/clock_20", "item/diamond_chestplate", "item/potion"] },
-    Preset { name: "Everything", desc: "All of it, trim later", on: [true; COUNT], icons: &["item/compass_20", "item/clock_20", "item/comparator", "item/diamond_chestplate", "item/potion"] },
+    // coords, clock, speed, gear, effects, hunger, spots, death, zoom, menu
+    Preset { name: "Minimal", desc: "Just where and when", on: [true, true, false, false, false, false, false, false, true, true], icons: &["item/compass_20", "item/clock_20"] },
+    Preset { name: "Survival", desc: "Gear, food and the way home", on: [true, true, false, true, true, true, true, true, true, true], icons: &["item/compass_20", "item/diamond_chestplate", "item/golden_carrot", "item/ender_eye"] },
+    Preset { name: "Everything", desc: "All of it, trim later", on: [true; COUNT], icons: &["item/compass_20", "item/comparator", "item/diamond_chestplate", "item/potion", "item/spyglass"] },
 ];
 
 /// How well `query` (lower case) finds a feature: lower is better, `None` is no match.
@@ -148,6 +211,10 @@ mod tests {
         assert_eq!(find("fps"), [SPEED]);
         assert_eq!(find("dura"), [GEAR]);
         assert_eq!(find("tools"), [GEAR]);
+        assert_eq!(find("saturation"), [HUNGER]);
+        assert_eq!(find("home"), [SPOTS]);
+        assert_eq!(find("died"), [DEATH]);
+        assert_eq!(find("optifine"), [ZOOM]);
         assert_eq!(find("zzz"), [] as [usize; 0]);
         assert_eq!(find("").len(), COUNT);
     }

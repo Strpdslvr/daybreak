@@ -1,9 +1,10 @@
 //! The menu, the things on screen and the first-run card. No game calls: it reads a `World` and draws on a `Painter`.
-use crate::doc::Doc;
+use crate::doc::{Doc, NEWS};
 use crate::features::*;
 use crate::motion::{Id, id, lerp, nth, out_cubic};
 use crate::paint::*;
 use crate::sky::{self, Sky, switch};
+use crate::spots::{At, Book, MAX_NAME, dimension_name, tidy};
 
 mod view;
 
@@ -21,6 +22,19 @@ pub struct World {
     pub effects: Vec<Effect>,
     /// Height of the game's own effect icons in the top right corner.
     pub icons: f32,
+    pub eye: [f64; 3],
+    /// On the death screen. Until the respawn the game still knows only the death before this one.
+    pub dead: bool,
+    /// While the game shows a food bar.
+    pub food: Option<Food>,
+    pub death: Option<At>,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Food {
+    pub level: i32,
+    pub saturation: f32,
+    /// What the food in hand would add, when it can be eaten now.
+    pub gain: Option<(i32, f32)>,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Gear {
@@ -51,9 +65,28 @@ pub enum Snd {
 #[derive(Clone, PartialEq, Debug)]
 pub enum Act {
     Close,
-    Bind(String),
-    ResetKey,
+    /// A key of `KEYS`, and what it is now.
+    Bind(usize, String),
+    ResetKey(usize),
     Save,
+}
+/// `mymod:deep_dark` as "Deep dark", for things without a translation.
+pub fn plain(id: &str) -> String {
+    let words = id.rsplit([':', '/', '.']).next().unwrap_or(id).replace('_', " ");
+    let mut chars = words.chars();
+    chars.next().map_or_else(String::new, |c| c.to_uppercase().chain(chars).collect())
+}
+/// `key.keyboard.right.shift` as "Right Shift", when the game has no better name.
+pub fn key_label(key: &str) -> String {
+    let words = key.strip_prefix("key.").unwrap_or(key);
+    let words = words.strip_prefix("keyboard.").unwrap_or(words);
+    words.split('.').map(plain).collect::<Vec<_>>().join(" ")
+}
+#[derive(Clone, Default)]
+pub struct Cap {
+    /// What is printed on the key.
+    pub label: String,
+    pub changed: bool,
 }
 
 const HEAD: f32 = 36.;
@@ -66,7 +99,9 @@ const SAMPLE_GEAR: [(&str, Gear); 2] = [("item/diamond_chestplate", Gear { left:
 
 pub struct App {
     pub doc: Doc,
-    undo: Vec<Doc>,
+    /// This world's waypoints.
+    pub book: Book,
+    undo: Vec<(Doc, Book)>,
     pub open: bool,
     /// How far the menu has unfolded.
     p: f32,
@@ -95,9 +130,20 @@ pub struct App {
     row_hover: Option<usize>,
     el_hover: Option<usize>,
     typed: f32,
-    pub binding: bool,
-    pub key_label: String,
-    pub key_changed: bool,
+    /// The key of `KEYS` waiting for a press.
+    pub binding: Option<usize>,
+    pub keys: [Cap; KEYS.len()],
+    /// The waypoint being renamed, and its name so far.
+    naming: Option<(usize, String)>,
+    /// The click this frame belonged to the waypoint being renamed.
+    kept: bool,
+    /// The waypoint pointed at in the list.
+    spot_hover: Option<usize>,
+    want_mark: bool,
+    /// Ticks since the player was last dead. For a moment after a respawn the game still says they stand where they fell.
+    calm: u32,
+    /// How much closer the view is, and how fast that changes.
+    zoom: [f32; 2],
     toast: Option<(String, f32)>,
     jobs: Vec<(f32, usize, bool)>,
     pub acts: Vec<Act>,
@@ -107,10 +153,10 @@ pub struct App {
 impl App {
     pub fn new(doc: Doc, welcome: bool) -> Self {
         Self {
-            doc, undo: Vec::new(), open: false, p: 0., welcome, card: false, wp: 0., preset: 1, sel: COORDS, sel_t: 9., dir: 1., query: String::new(),
+            doc, book: Book::default(), undo: Vec::new(), open: false, p: 0., welcome, card: false, wp: 0., preset: 1, sel: COORDS, sel_t: 9., dir: 1., query: String::new(),
             scroll: [0.; 2], bar: 0., reveal: None, drag: None, grab: [0.; 2], from: [0.; 2], before: doc, rects: [None; ELEMENTS], push: [0.; ELEMENTS],
-            guide: [None; 2], guide_at: [0.; 2], row_hover: None, el_hover: None, typed: 9., binding: false, key_label: "Right Shift".into(),
-            key_changed: false, toast: None, jobs: Vec::new(), acts: Vec::new(), sounds: Vec::new(),
+            guide: [None; 2], guide_at: [0.; 2], row_hover: None, el_hover: None, typed: 9., binding: None, keys: std::array::from_fn(|i| Cap { label: key_label(KEYS[i].default), changed: false }),
+            naming: None, kept: false, spot_hover: None, want_mark: false, calm: 0, zoom: [1., 0.], toast: None, jobs: Vec::new(), acts: Vec::new(), sounds: Vec::new(),
         }
     }
     pub fn reduced(&self) -> bool {
@@ -130,22 +176,27 @@ impl App {
     fn play(&mut self, s: Snd) {
         self.sounds.push(s);
     }
-    fn remember(&mut self, before: Doc) {
-        if before != self.doc {
-            self.undo.push(before);
+    fn remember(&mut self, before: Doc, book: Book) {
+        if before != self.doc || book != self.book {
+            self.undo.push((before, book));
             if self.undo.len() > 50 {
                 self.undo.remove(0);
             }
         }
     }
     fn change(&mut self, f: impl FnOnce(&mut Doc)) {
-        let before = self.doc;
+        let (before, book) = (self.doc, self.book.clone());
         f(&mut self.doc);
-        self.remember(before);
+        self.remember(before, book);
+    }
+    fn change_book(&mut self, f: impl FnOnce(&mut Book)) {
+        let (before, book) = (self.doc, self.book.clone());
+        f(&mut self.book);
+        self.remember(before, book);
     }
     fn undo(&mut self) {
-        if let Some(doc) = self.undo.pop() {
-            self.doc = doc;
+        if let Some((doc, book)) = self.undo.pop() {
+            (self.doc, self.book, self.naming) = (doc, book, None);
             self.jobs.clear();
             self.play(Snd::Off);
         }
@@ -157,7 +208,8 @@ impl App {
     fn pick(&mut self, i: usize) {
         if i != self.sel {
             self.dir = if i > self.sel { 1. } else { -1. };
-            (self.sel, self.sel_t, self.scroll[1], self.binding) = (i, 0., 0., false);
+            self.finish_naming();
+            (self.sel, self.sel_t, self.scroll[1], self.binding) = (i, 0., 0., None);
         }
     }
     fn shown(&self, i: usize) -> bool {
@@ -166,7 +218,7 @@ impl App {
 
     // ---- What the game tells us ------------------------------------------
     pub fn opened(&mut self) {
-        (self.query, self.binding, self.drag, self.typed) = (String::new(), false, None, 9.);
+        (self.query, self.binding, self.naming, self.drag, self.typed) = (String::new(), None, None, None, 9.);
         // They found it, so the hint can go.
         if let Some((_, age)) = &mut self.toast {
             *age = age.max(3.6);
@@ -183,11 +235,17 @@ impl App {
         } else if self.open {
             self.play(Snd::Close);
         }
-        (self.open, self.drag, self.binding, self.guide) = (false, None, false, [None; 2]);
+        self.finish_naming();
+        (self.open, self.drag, self.binding, self.guide) = (false, None, None, [None; 2]);
         self.acts.push(Act::Save);
     }
     pub fn typed(&mut self, c: char) {
-        if self.open && !self.binding && !c.is_control() && (c != ' ' || !self.query.is_empty()) && self.query.chars().count() < 24 {
+        if let Some((_, name)) = &mut self.naming {
+            if !c.is_control() && name.chars().count() < MAX_NAME {
+                name.push(c);
+                self.typed = 0.;
+            }
+        } else if self.open && self.binding.is_none() && !c.is_control() && (c != ' ' || !self.query.is_empty()) && self.query.chars().count() < 24 {
             self.query.push(c);
             self.searched();
         }
@@ -201,14 +259,22 @@ impl App {
     /// A key went down over our screen. Returns whether it was ours; the game closes the screen on Escape itself.
     pub fn key(&mut self, key: &str, ctrl: bool, repeat: bool, menu_key: &str) -> bool {
         let name = key.strip_prefix("key.keyboard.").unwrap_or(key);
-        if self.binding {
+        if self.binding.is_some() {
             if !repeat {
-                self.binding = false;
-                if name != "escape" {
-                    self.acts.push(Act::Bind(key.to_owned()));
-                    self.play(Snd::On);
-                }
+                if name == "escape" { self.binding = None } else { self.bind(key) }
             }
+            return true;
+        }
+        if let Some((_, text)) = &mut self.naming {
+            match name {
+                "enter" | "keypad.enter" => self.finish_naming(),
+                "escape" => self.naming = None,
+                "backspace" if ctrl => text.clear(),
+                "backspace" => _ = text.pop(),
+                // The letters arrive as typing; nothing else may move the list or close the menu.
+                _ => return false,
+            }
+            self.typed = 0.;
             return true;
         }
         if self.card {
@@ -258,12 +324,123 @@ impl App {
         }
         true
     }
+    /// A key or mouse button was pressed while one was asked for.
+    pub fn bind(&mut self, key: &str) {
+        if let Some(k) = self.binding.take() {
+            self.acts.push(Act::Bind(k, key.to_owned()));
+            self.play(Snd::On);
+        }
+    }
+    fn finish_naming(&mut self) {
+        if let Some((id, name)) = self.naming.take() {
+            let name = tidy(&name);
+            // An empty name keeps the old one.
+            if !name.is_empty() {
+                self.change_book(|b| b.spots.iter_mut().filter(|s| s.id == id).for_each(|s| s.name = name.clone()));
+            }
+        }
+    }
+
+    // ---- The world -----------------------------------------------------------
+    /// Another world or server: its own waypoints, and nothing to undo from the last one.
+    pub fn enter(&mut self, book: Book) {
+        (self.book, self.naming) = (book, None);
+        self.undo.clear();
+        if self.doc.seen < NEWS && !self.welcome {
+            self.doc.seen = NEWS;
+            self.toast = Some((format!("New: {} marks a spot, hold {} to zoom", self.keys[MARK_KEY].label, self.keys[ZOOM_KEY].label), -2.));
+            self.acts.push(Act::Save);
+        }
+    }
+    /// Marks where the player stands.
+    pub fn mark(&mut self, world: &World) {
+        let at = At { pos: world.pos, dimension: world.dimension.clone() };
+        if let Some(spot) = self.book.near(&at) {
+            self.toast = Some((format!("Already marked: {}", spot.name), 0.));
+            self.play(Snd::Off);
+            return;
+        }
+        self.change_book(|b| _ = b.add(at.clone(), world.biome.as_deref(), INKS.len()));
+        let text = match self.book.near(&at) {
+            Some(spot) => format!("Marked {}", spot.name),
+            None => "There is no room for more waypoints".into(),
+        };
+        // Marking a spot says they want to see it.
+        self.doc.on[SPOTS] = true;
+        if !self.open {
+            self.toast = Some((text, 0.));
+        }
+        self.play(Snd::Drop);
+        self.acts.push(Act::Save);
+    }
+    /// The last death, unless the player has been there since.
+    fn death<'a>(&self, world: &'a World) -> Option<&'a At> {
+        world.death.as_ref().filter(|d| !world.dead && self.book.settled.as_ref() != Some(*d))
+    }
+    /// Every tick: reaching the last death settles it.
+    pub fn tick(&mut self, world: &World) {
+        if world.dead {
+            self.calm = 0;
+            // Dying twice in the same place is still a death to go back for.
+            if self.book.settled.take().is_some() {
+                self.acts.push(Act::Save);
+            }
+            return;
+        }
+        self.calm = self.calm.saturating_add(1);
+        let there = self.death(world).and_then(|d| d.distance(world.eye, &world.dimension)).is_some_and(|d| d < 4.);
+        if there && self.calm > 100 && self.doc.is(DEATH, "clear") {
+            self.book.settled = world.death.clone();
+            self.acts.push(Act::Save);
+        }
+    }
+    /// Every frame, whether anything is drawn or not.
+    pub fn look(&mut self, dt: f32, held: bool) {
+        let to = if held && self.doc.on[ZOOM] { f32::from(self.doc.get(ZOOM, "by")) } else { 1. };
+        if !self.doc.is(ZOOM, "smooth") || self.reduced() {
+            self.zoom = [to, 0.];
+            return;
+        }
+        // Eased in powers, so 2x to 4x takes as long as 4x to 8x.
+        let (mut x, mut v, to) = (self.zoom[0].ln(), self.zoom[1], to.ln());
+        let w = std::f32::consts::TAU * 2.8;
+        let dt = dt.clamp(0., 0.05);
+        let steps = (dt / 0.004).ceil().max(1.);
+        for _ in 0..steps as u32 {
+            v += (w * w * (to - x) - 2. * w * v) * dt / steps;
+            x += v * dt / steps;
+        }
+        self.zoom = if (to - x).abs() < 0.0005 && v.abs() < 0.005 { [to.exp(), 0.] } else { [x.exp(), v] };
+    }
+    pub fn zoomed(&self) -> bool {
+        self.zoom[0] > 1.001
+    }
+    /// A field of view in degrees, as close as the player asked for.
+    pub fn fov(&self, degrees: f32) -> f32 {
+        if self.zoomed() { ((degrees.to_radians() / 2.).tan() / self.zoom[0]).atan().to_degrees() * 2. } else { degrees }
+    }
+    /// The mouse sensitivity that turns the zoomed view as far across the screen as usual. The game turns by the
+    /// cube of `0.6 s + 0.2`.
+    pub fn sensitivity(&self, s: f64) -> f64 {
+        if self.zoomed() { ((s * 0.6 + 0.2) / f64::from(self.zoom[0]).cbrt() - 0.2) / 0.6 } else { s }
+    }
+    /// The wheel turned while zooming.
+    pub fn zoom_by(&mut self, up: bool) {
+        let Some((n, Kind::Range { min, max, step, .. })) = FEATURES[ZOOM].opts.iter().enumerate().find(|o| o.1.key == "by").map(|(n, o)| (n, &o.kind)) else { return };
+        let v = &mut self.doc.val[ZOOM][n];
+        let to = (*v + if up { *step } else { -step }).clamp(*min, *max);
+        if to != *v {
+            *v = to;
+            self.play(Snd::Tick);
+        }
+    }
+
     fn choose(&mut self, i: usize) {
         self.doc.on = PRESETS[i].on;
         (self.welcome, self.card) = (false, false);
         self.undo.clear();
         self.play(Snd::On);
-        self.toast = Some((format!("Press {} to change anything", self.key_label), 0.));
+        self.toast = Some((format!("Press {} to change anything", self.keys[MENU_KEY].label), 0.));
         self.acts.extend([Act::Close, Act::Save]);
     }
 
@@ -291,6 +468,14 @@ impl App {
         self.wp = Self::go(p, self.wp, self.card, 0.34, 0.16);
         let (w, h) = (p.w, p.h);
         p.fill(0., 0., w, h, INK, 0.22 * out_cubic(self.p.max(self.wp)));
+        if std::mem::take(&mut self.want_mark) {
+            self.mark(world);
+        }
+        let click = p.ptr.clicked();
+        self.kept = false;
+        self.markers(p, world);
+        self.hunger(p, world);
+        self.spot_hover = None;
         self.el_hover = None;
         self.push = self.stack(world.icons);
         let drag = self.drag;
@@ -303,6 +488,10 @@ impl App {
         }
         self.row_hover = None;
         self.menu(p, world);
+        // A click anywhere else keeps the name as typed.
+        if click && !self.kept {
+            self.finish_naming();
+        }
         self.first_run(p, world);
         if let Some((text, age)) = self.toast.take() {
             let a = p.m.spring_from(id("toast"), if age < 3.6 { 1. } else { 0. }, 5., 0.7, 0.);
@@ -335,12 +524,13 @@ mod tests {
     }
     impl Rig {
         fn new(welcome: bool) -> Self {
-            let world = World { pos: [-1797, 71, 799], yaw: -90., biome: Some("Cherry Grove".into()), dimension: "minecraft:overworld".into(), time: 23150 + 24000 * 13, fps: 120, ..World::default() };
+            let world = World { pos: [-1797, 71, 799], yaw: -90., biome: Some("Cherry Grove".into()), dimension: "minecraft:overworld".into(), time: 23150 + 24000 * 13, fps: 120, eye: [-1796.5, 72.6, 799.5], ..World::default() };
             Self { app: App::new(Doc::default(), welcome), m: Motion::default(), ptr: Pointer::default(), world, size: [960., 540.], px: 2., paper: fake::Paper::default() }
         }
         fn run(&mut self, ms: u32, at: [f32; 2]) {
             for _ in 0..(ms / 8).max(1) {
                 self.m.begin(0.008);
+                self.app.look(0.008, false);
                 self.ptr.begin(at);
                 self.paper = fake::Paper::default();
                 self.app.frame(&mut Painter::new(&mut self.paper, &mut self.m, &mut self.ptr, self.px, self.size), &self.world);
@@ -370,14 +560,14 @@ mod tests {
         assert!(r.shows("Cherry Grove, facing east") && r.shows("5:09 am") && r.shows("Day 14") && !r.shows("Daybreak"));
         r.app.opened();
         r.run(600, FAR);
-        for f in &FEATURES {
+        for f in FEATURES.iter().take(6) {
             assert!(r.shows(f.name), "{}", f.name);
         }
         assert!(r.app.key("key.keyboard.right.shift", false, false, "key.keyboard.right.shift"));
         assert_eq!(r.app.acts, [Act::Close]);
         r.app.closed();
         r.run(400, FAR);
-        assert!(!r.shows("Settings") && !r.app.busy());
+        assert!(!r.shows("Waypoints") && !r.app.busy());
     }
     #[test]
     fn a_switch_turns_a_feature_on_and_undo_takes_it_back() {
@@ -548,6 +738,198 @@ mod tests {
         assert_eq!(r.app.doc.on, PRESETS[0].on);
         r.app.undo();
         assert_eq!(r.app.doc.on, Doc::default().on);
+    }
+    /// Opens the menu on the waypoints page with one spot 100 blocks ahead.
+    fn with_spot() -> Rig {
+        let mut r = Rig::new(false);
+        r.app.mark(&World { pos: [-1697, 71, 799], ..r.world.clone() });
+        r.run(600, FAR);
+        r
+    }
+    #[test]
+    fn marking_names_the_spot_and_never_twice() {
+        let mut r = Rig::new(false);
+        r.app.doc.on[SPOTS] = false;
+        let here = r.world.clone();
+        r.app.mark(&here);
+        assert!(r.app.doc.on[SPOTS] && r.app.acts.contains(&Act::Save));
+        assert_eq!(r.app.book.spots[0].name, "Cherry Grove");
+        r.run(100, FAR);
+        assert!(r.shows("Marked Cherry Grove"));
+        r.app.mark(&here);
+        assert_eq!(r.app.book.spots.len(), 1);
+        r.run(100, FAR);
+        assert!(r.shows("Already marked: Cherry Grove"));
+    }
+    #[test]
+    fn looking_at_a_waypoint_names_it() {
+        let mut r = with_spot();
+        r.app.toast = None;
+        r.run(400, AWAY);
+        assert!(r.shows("Cherry Grove") && r.shows("100 m"), "it is straight ahead");
+        r.app.book.spots[0].at.pos[2] += 60;
+        r.run(600, AWAY);
+        assert!(!r.shows("100 m") && !r.shows("117 m"), "now it is off to the side");
+        r.app.doc.val[SPOTS][1] = 1;
+        r.run(600, AWAY);
+        assert!(r.shows("117 m"), "unless names always show");
+        r.world.dimension = "minecraft:the_nether".into();
+        r.run(100, AWAY);
+        assert!(!r.shows("117 m"));
+    }
+    #[test]
+    fn only_the_waypoint_looked_at_opens() {
+        let mut r = with_spot();
+        r.world.death = Some(At { pos: [-1697, 71, 801], dimension: "minecraft:overworld".into() });
+        r.run(800, AWAY);
+        assert!(r.shows("Cherry Grove") && !r.shows("You died here"));
+    }
+    #[test]
+    fn a_click_renames_enter_keeps_escape_does_not() {
+        let mut r = with_spot();
+        r.app.opened();
+        r.app.pick(SPOTS);
+        r.run(800, FAR);
+        let at = r.find("Cherry Grove");
+        r.click([at[0] + 4., at[1] + 3.]);
+        assert!(r.app.naming.is_some());
+        assert!(r.app.key("key.keyboard.backspace", true, false, ""));
+        "Home base".chars().for_each(|c| r.app.typed(c));
+        assert!(r.app.query.is_empty(), "typing went to the name");
+        assert!(r.app.key("key.keyboard.enter", false, false, ""));
+        assert_eq!(r.app.book.spots[0].name, "Home base");
+        r.run(100, FAR);
+        let at = r.find("Home base");
+        r.click([at[0] + 4., at[1] + 3.]);
+        r.app.typed('!');
+        assert!(r.app.key("key.keyboard.escape", false, false, ""));
+        assert_eq!(r.app.book.spots[0].name, "Home base");
+        r.click([at[0] + 4., at[1] + 3.]);
+        r.app.typed('2');
+        r.run(16, FAR);
+        r.click(r.find("Show name"));
+        assert_eq!(r.app.book.spots[0].name, "Home base2", "clicking elsewhere keeps it");
+        r.app.undo();
+        assert_eq!(r.app.book.spots[0].name, "Home base");
+    }
+    #[test]
+    fn a_waypoint_can_be_recoloured_removed_and_brought_back() {
+        let mut r = with_spot();
+        r.app.opened();
+        r.app.pick(SPOTS);
+        r.run(800, FAR);
+        let [x, y] = r.find("Cherry Grove");
+        let ink = r.app.book.spots[0].ink;
+        r.click([x - 10., y + 4.]);
+        assert_eq!(r.app.book.spots[0].ink, ink + 1);
+        r.run(300, [x + 2., y + 4.]);
+        let [x, y] = r.find("Remove");
+        r.click([x + 8., y + 4.]);
+        assert!(r.app.book.spots.is_empty());
+        assert!(r.app.key("key.keyboard.z", true, false, ""));
+        assert_eq!(r.app.book.spots.len(), 1);
+    }
+    #[test]
+    fn the_button_marks_where_you_stand() {
+        let mut r = Rig::new(false);
+        r.app.opened();
+        r.app.pick(SPOTS);
+        r.run(800, FAR);
+        assert!(r.shows("No waypoints in this world yet."));
+        let [x, y] = r.find("Mark this spot");
+        r.click([x + 5., y + 4.]);
+        assert_eq!(r.app.book.spots[0].at.pos, r.world.pos);
+    }
+    #[test]
+    fn the_last_death_stays_until_you_are_back() {
+        let mut r = Rig::new(false);
+        let grave = At { pos: [-1797 + 61, 71, 799], dimension: "minecraft:overworld".into() };
+        r.world.death = Some(grave.clone());
+        r.app.tick(&r.world);
+        r.run(800, AWAY);
+        assert!(r.shows("You died here") && r.shows("61 m"));
+        (r.world.eye, r.world.dead) = ([-1735.5, 72.6, 799.5], true);
+        r.app.tick(&r.world);
+        assert_eq!(r.app.book.settled, None, "dying there is not going back");
+        r.world.dead = false;
+        r.app.tick(&r.world);
+        assert_eq!(r.app.book.settled, None, "just respawned, and the game has not moved them yet");
+        (0..100).for_each(|_| r.app.tick(&r.world));
+        assert_eq!(r.app.book.settled, Some(grave));
+        r.world.eye = [-1796.5, 72.6, 799.5];
+        r.run(400, AWAY);
+        assert!(!r.shows("You died here"));
+        r.world.dead = true;
+        r.app.tick(&r.world);
+        r.world.dead = false;
+        r.run(400, AWAY);
+        assert!(r.shows("You died here"), "the same place again");
+        r.world.death = Some(At { pos: [0, 10, 0], dimension: "minecraft:the_nether".into() });
+        assert!(r.app.death(&r.world).is_some(), "a new death is marked again");
+        r.app.opened();
+        r.app.pick(DEATH);
+        r.run(400, FAR);
+        assert!(r.shows("in the Nether"));
+    }
+    #[test]
+    fn zoom_eases_in_and_back_to_exactly_normal() {
+        let mut app = App::new(Doc::default(), false);
+        app.look(0.008, true);
+        assert!(app.zoomed() && app.fov(70.) > 60., "it does not jump");
+        (0..200).for_each(|_| app.look(0.008, true));
+        assert!((app.zoom[0] - 4.).abs() < 0.01);
+        let want = ((35_f32.to_radians()).tan() / 4.).atan().to_degrees() * 2.;
+        assert!((app.fov(70.) - want).abs() < 0.05);
+        let turn = |s: f64| (s * 0.6 + 0.2).powi(3);
+        assert!((turn(app.sensitivity(0.5)) * 4. / turn(0.5) - 1.).abs() < 0.01);
+        (0..300).for_each(|_| app.look(0.008, false));
+        assert_eq!((app.fov(70.), app.sensitivity(0.5)), (70., 0.5));
+        app.doc.val[ZOOM][2] = 0;
+        app.look(0.008, true);
+        assert_eq!(app.zoom[0], 4.);
+        app.doc.on[ZOOM] = false;
+        app.look(0.008, true);
+        assert!(!app.zoomed());
+    }
+    #[test]
+    fn the_wheel_changes_the_zoom_within_its_limits() {
+        let mut app = App::new(Doc::default(), false);
+        (0..30).for_each(|_| app.zoom_by(true));
+        assert_eq!(app.doc.get(ZOOM, "by"), 10);
+        (0..30).for_each(|_| app.zoom_by(false));
+        assert_eq!(app.doc.get(ZOOM, "by"), 2);
+    }
+    #[test]
+    fn hidden_hunger_shows_only_with_a_food_bar() {
+        let mut r = Rig::new(false);
+        let bars = |r: &Rig| r.paper.fills.iter().filter(|f| f.0[1] == 499. && f.1 & 0xFF_FFFF == AMBER).map(|f| f.0[2]).collect::<Vec<_>>();
+        r.run(400, AWAY);
+        assert!(bars(&r).is_empty());
+        r.world.food = Some(Food { level: 14, saturation: 10., gain: Some((19, 16.)) });
+        r.run(1500, AWAY);
+        let got = bars(&r);
+        assert!(got.len() == 2 && (got[0] - 64.8).abs() < 0.6 && (got[1] - 40.5).abs() < 0.6, "{got:?}");
+    }
+    #[test]
+    fn people_coming_from_0_1_hear_the_news_once() {
+        let mut r = Rig::new(false);
+        r.app.doc = Doc::read("moved=1\n");
+        r.app.enter(Book::default());
+        r.run(1000, AWAY);
+        assert!(r.shows("New: B marks a spot, hold C to zoom"));
+        assert_eq!(Doc::read(&r.app.doc.write()).seen, NEWS);
+    }
+    #[test]
+    fn another_world_has_its_own_waypoints() {
+        let mut r = with_spot();
+        r.app.enter(Book::default());
+        assert!(r.app.book.spots.is_empty());
+        r.app.undo();
+        assert!(r.app.book.spots.is_empty(), "undo never brings back another world's");
+    }
+    #[test]
+    fn keys_have_readable_names() {
+        assert_eq!(["key.keyboard.right.shift", "key.keyboard.b", "key.mouse.middle"].map(key_label), ["Right Shift", "B", "Mouse Middle"]);
     }
     #[test]
     fn times_read_like_people_say_them() {
