@@ -6,20 +6,26 @@ It puts what you need on screen and keeps the rest out of the way.
 ![The Daybreak menu over a world at dawn](page/menu.jpg)
 
 **Press Right Shift** to open the menu. Type to search, drag anything on your screen to move it, scroll over it to
-resize it, and press Ctrl+Z to undo. **B** marks the spot you stand on, and holding **C** zooms in. You can change all
-three keys.
+resize it, and press Ctrl+Z to undo. **B** marks the spot you stand on, holding **C** zooms in, **N** turns on
+fullbright and **H** safe light. You can change all of them.
 
 | | |
 | --- | --- |
 | Coordinates | Position, biome, direction, and the matching Nether position |
 | Clock | Your world's time and day |
+| Compass | A strip at the top of your screen: which way you look, with your waypoints and last death on it |
 | Speed | Frames per second, and ping on servers |
 | Armor and tools | Uses left in what you wear and hold, with a warning when low |
+| Supplies | How many you have left of what you hold, your arrows and other kit, and free slots |
 | Effects | Potion effects and their time left |
+| Pickups | What you just picked up, added together |
 | Hidden hunger | Saturation above your food, and what the food in your hand would add |
 | Waypoints | Spots you marked, with their name and distance when you look at them |
 | Last death | Where you died, until you get back there |
+| Safe light | Marks on the ground where monsters can appear: red is always, blue is only at night |
 | Zoom | Hold a key to look closer, scroll to change how much |
+| Fullbright | See in the dark in your own worlds, as if every corner had a torch |
+| Low fire | Flames cover less of your view when you burn, or none at all |
 
 Waypoints are kept per world, and per server address. Worlds you join with a friend's invite code share one list, because
 the game does not tell mods which one you are in.

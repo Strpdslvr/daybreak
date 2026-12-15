@@ -1,4 +1,4 @@
-summary = "Coordinates, clock, gear, waypoints and zoom, in one menu that is nice to use."
+summary = "Coordinates, clock, gear, waypoints, zoom and fullbright, in one menu that is nice to use."
 description = """
 Daybreak puts what you need in survival on your screen and keeps the rest out of the way.
 
@@ -9,10 +9,16 @@ Press **Right Shift** to open the menu. Type to search, drag anything on your sc
 - **Speed:** frames per second, and ping on servers.
 - **Armor and tools:** uses left in what you wear and hold, with a warning when something is nearly worn out.
 - **Effects:** potion effects and the time they have left.
+- **Compass:** which way you look, with your waypoints and last death on a strip at the top of your screen.
+- **Supplies:** what you hold and what you rely on: arrows, rockets, torches, totems, free slots.
+- **Pickups:** what you just picked up, added together.
 - **Hidden hunger:** saturation as a thin bar above your food, and what the food in your hand would add.
 - **Waypoints:** press **B** to mark where you stand, and look at a mark to see its name and distance. Every world and server has its own.
 - **Last death:** marks where you died until you get back there.
 - **Zoom:** hold **C** to look closer, and scroll to change how much.
+- **Fullbright:** press **N** to see in the dark in your own worlds, as if every corner had a torch.
+- **Safe light:** press **H** to mark where monsters can appear on the ground around you.
+- **Low fire:** flames cover less of your view when you burn.
 
 The first time you enter a world, pick Minimal, Survival or Everything as a starting point. Everything can be changed later, including the keys, sounds, blur and motion.
 
@@ -26,7 +32,7 @@ caption = "The menu, with this world's waypoints. Its header shows the world's t
 
 [[screenshots]]
 path = "page/screen.jpg"
-caption = "Waypoints, the last death, position, time, potion effects and gear while playing."
+caption = "Compass, waypoints, the last death, supplies, pickups, position, time, effects and gear while playing."
 
 [[screenshots]]
 path = "page/start.jpg"

@@ -26,6 +26,8 @@ pub trait Canvas {
     fn texture(&mut self, path: &str, side: i32, rect: [f32; 4], argb: u32);
     /// The player's own item, as the inventory draws it.
     fn gear(&mut self, n: usize, at: [f32; 2], size: f32);
+    /// A kind of item the player has or had.
+    fn item(&mut self, n: usize, at: [f32; 2], size: f32);
     fn clip(&mut self, rect: [f32; 4]);
     fn unclip(&mut self);
     /// Where a point in the world is on screen, unless it is behind the player.
@@ -287,6 +289,10 @@ impl<'a> Painter<'a> {
         let r = self.place(x, y, size, size);
         self.canvas.gear(n, [r[0], r[1]], size * self.t.scale);
     }
+    pub fn item(&mut self, n: usize, x: f32, y: f32, size: f32) {
+        let r = self.place(x, y, size, size);
+        self.canvas.item(n, [r[0], r[1]], size * self.t.scale);
+    }
     /// Whether the mouse is in a box, without claiming it.
     pub fn inside(&self, x: f32, y: f32, w: f32, h: f32) -> bool {
         let t = self.t;
@@ -338,6 +344,7 @@ pub mod fake {
         }
         fn texture(&mut self, _: &str, _: i32, _: [f32; 4], _: u32) {}
         fn gear(&mut self, _: usize, _: [f32; 2], _: f32) {}
+        fn item(&mut self, _: usize, _: [f32; 2], _: f32) {}
         fn clip(&mut self, _: [f32; 4]) {
             self.depth += 1;
         }

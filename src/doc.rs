@@ -1,9 +1,9 @@
 //! The player's choices: values, undo, and the file they live in. No game calls.
-use crate::features::{COUNT, FEATURES, Kind, MAX_OPTS, Place};
+use crate::features::{COUNT, FEATURES, Kind, LATER, MAX_OPTS, Place};
 use std::{fmt::Write, io, path::Path};
 
 /// Goes up when a version brings something worth a hint.
-pub const NEWS: u8 = 2;
+pub const NEWS: u8 = 3;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Doc {
@@ -63,6 +63,7 @@ impl Doc {
     pub fn read(text: &str) -> Self {
         // Files from before 0.2 do not say.
         let mut doc = Self { seen: 1, ..Self::default() };
+        LATER.into_iter().for_each(|i| doc.on[i] = false);
         for (key, value) in text.lines().filter_map(|l| l.split_once('=')) {
             let value = value.trim();
             if key == "moved" {
@@ -89,7 +90,7 @@ impl Doc {
                         Kind::Pick(items) => (0..items.len() as i16).contains(&v),
                         Kind::Range { min, max, step, .. } => (min..=max).contains(&v) && (v - min) % step == 0,
                         Kind::Ink => (0..crate::paint::INKS.len() as i16).contains(&v),
-                        Kind::Key(_) | Kind::Presets | Kind::Spots | Kind::Death => false,
+                        Kind::Key(_) | Kind::Presets | Kind::Spots | Kind::Death | Kind::Held => false,
                     };
                     if ok {
                         doc.val[i][n] = v;
@@ -121,6 +122,7 @@ mod tests {
     fn a_broken_file_never_breaks_the_mod() {
         let text = "gear.warn=9999\ngear.warn=3\ncoords.ink=-4\ncoords.place=7 0 NaN\nnope.on=1\nclock.on\n=\nmenu.on=0\nclock.size=2";
         let mut want = Doc { seen: 1, ..Doc::default() };
+        LATER.into_iter().for_each(|i| want.on[i] = false);
         want.val[CLOCK][4] = 2;
         assert_eq!(Doc::read(text), want);
     }
@@ -131,6 +133,13 @@ mod tests {
         assert!(doc.on[HUNGER] && doc.on[SPOTS] && doc.on[DEATH] && doc.on[ZOOM]);
         assert!(doc.seen < NEWS);
         assert_eq!(Doc::read(&Doc::default().write()).seen, NEWS);
+    }
+    #[test]
+    fn an_update_never_puts_something_new_on_the_screen() {
+        let old = "seen=2\nmoved=1\ncoords.on=1\nzoom.on=1\n";
+        assert!(LATER.into_iter().all(|i| !Doc::read(old).on[i]));
+        assert!(Doc::default().on[PICKS], "a first install has them");
+        assert!(Doc::read("seen=2\ncompass.on=1\n").on[COMPASS], "a choice in the file counts");
     }
     #[test]
     fn reset_is_offered_only_after_a_change() {

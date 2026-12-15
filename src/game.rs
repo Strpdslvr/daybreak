@@ -1,5 +1,7 @@
 //! Everything that reads the game or draws with it. When Sunrise's API changes, this file and `lib.rs` change with it.
-use crate::app::{Effect, Food, Gear, Snd, World, key_label, plain};
+use crate::app::{Effect, Food, Gear, Snd, Supply, World, key_label, plain};
+use crate::dark::{DOWN, Marks, UP, dark};
+use crate::pack::Pack;
 use crate::paint::Canvas;
 use crate::spots::{At, server_id};
 use mod_api::client::hud_layout::{Blend, GuiDraw, PoseOp};
@@ -8,10 +10,38 @@ use std::collections::HashMap;
 
 const SLOTS: [EquipmentSlot; 6] = [EquipmentSlot::Head, EquipmentSlot::Chest, EquipmentSlot::Legs, EquipmentSlot::Feet, EquipmentSlot::MainHand, EquipmentSlot::OffHand];
 
+/// A kind of item, for lists that count them.
+pub struct Item {
+    /// One of them, to draw.
+    pub stack: ItemStack,
+    id: String,
+    name: String,
+    /// Two of these can differ in more than wear, like potions.
+    varied: bool,
+}
+/// Which of the slower reads somebody looks at.
+#[derive(Clone, Copy, Default)]
+pub struct Want {
+    pub effects: bool,
+    pub supplies: bool,
+    pub picks: bool,
+}
+/// What a block means for monsters.
+#[derive(Clone, Copy, Default)]
+struct Ground {
+    floor: bool,
+    open: bool,
+}
 #[derive(Default)]
 pub struct Reader {
     pub world: World,
     pub stacks: Vec<ItemStack>,
+    /// Every kind of item seen in this world; what is drawn refers to them by number.
+    pub items: Vec<Item>,
+    /// What was just picked up: which item, its name, how many.
+    pub gained: Vec<(usize, String, u32)>,
+    pack: Pack,
+    ground: HashMap<BlockState, Ground>,
     names: HashMap<String, String>,
 }
 impl Reader {
@@ -33,13 +63,16 @@ impl Reader {
         true
     }
     /// The rest, every tick.
-    pub fn tick(&mut self, host: &dyn ClientHost, effects_shown: bool) {
+    pub fn tick(&mut self, host: &dyn ClientHost, want: Want) {
         let Some(player) = host.local_player() else { return };
         let me = player.entity();
         let session = host.client_session();
-        let local = session.client_server().is_some_and(|s| s.integrated_local);
-        self.world.ping = session.client_latency().filter(|_| !local);
-        self.world.dimension = host.dimension().to_owned();
+        self.world.own = session.client_server().is_some_and(|s| s.integrated_local);
+        self.world.ping = session.client_latency().filter(|_| !self.world.own);
+        if self.world.dimension != host.dimension() {
+            self.world.dimension = host.dimension().to_owned();
+            self.pack.hush(40);
+        }
         if let Some(level) = host.level(host.dimension()) {
             self.world.time = level.day_time(host).unwrap_or(self.world.time);
             self.world.biome = level.client_biome(host, self.world.pos).map(|id| self.name(host, "biome", &id));
@@ -50,6 +83,12 @@ impl Reader {
         });
         self.world.food = self.food(host, player);
         self.world.dead = host.living(me).and_then(|me| me.health(host)).is_some_and(|h| h <= 0.);
+        if self.world.dead {
+            self.pack.hush(40);
+        }
+        if want.supplies || want.picks {
+            self.inventory(host, player, want);
+        }
         let Some(me) = host.living(me) else { return };
         self.stacks.clear();
         self.world.gear.clear();
@@ -75,7 +114,122 @@ impl Reader {
             })
             .collect();
         // The game draws good effects in a first row of icons and the others in a second.
-        self.world.icons = if effects_shown { 0. } else if bad { 52. } else if good { 26. } else { 0. };
+        self.world.icons = if want.effects { 0. } else if bad { 52. } else if good { 26. } else { 0. };
+    }
+    /// The number of an item's kind.
+    fn kind(&mut self, host: &dyn ClientHost, stack: &ItemStack) -> usize {
+        if let Some(n) = self.items.iter().position(|i| i.stack.same_item(stack) && (!i.varied || i.stack.same_components(stack))) {
+            return n;
+        }
+        let id = stack.item().id(host);
+        let varied = id.ends_with("potion") || id.ends_with("tipped_arrow") || id.ends_with("enchanted_book");
+        let mut one = if varied { stack.clone() } else { ItemStack::of(stack.item()) };
+        let _ = one.set_count(1);
+        let name = host.hover_name(&one).ok().and_then(|t| host.text_string(&t).ok()).filter(|n| !n.is_empty()).unwrap_or_else(|| plain(&id));
+        self.items.push(Item { stack: one, id, name, varied });
+        self.items.len() - 1
+    }
+    /// Counts what the player carries, for the supplies and the pickups.
+    fn inventory(&mut self, host: &dyn ClientHost, player: PlayerRef, want: Want) {
+        const HOTBAR_AND_BAG: u32 = 36;
+        const CHEST: u32 = 38;
+        let Some(slots) = player.inventory_slots(host) else { return };
+        let hand = player.selected_slot(host).map(|s| s as u32);
+        let mut counts: HashMap<usize, u32> = HashMap::new();
+        let (mut free, mut held, mut gliding) = (HOTBAR_AND_BAG, None, false);
+        for (slot, stack) in &slots {
+            let kind = self.kind(host, stack);
+            *counts.entry(kind).or_default() += stack.count();
+            free -= u32::from(*slot < HOTBAR_AND_BAG);
+            if Some(*slot) == hand && host.max_stack_size(stack.item()).is_some_and(|m| m > 1) {
+                held = Some(kind);
+            }
+            gliding |= *slot == CHEST && self.items[kind].id == "minecraft:elytra";
+        }
+        if want.supplies {
+            self.world.free = free;
+            self.world.supplies = self.supplies(host, &counts, held, gliding);
+        }
+        // Creative takes what it likes out of nowhere.
+        let creative = !matches!(player.game_mode(host), Some(GameMode::Survival | GameMode::Adventure));
+        let more = self.pack.see(counts, creative || !host.playing());
+        if want.picks {
+            self.gained.extend(more.into_iter().map(|(k, n)| (k, self.items[k].name.clone(), n)));
+        }
+    }
+    /// What is in hand, and what the player relies on right now: arrows only with a bow, rockets only with wings.
+    fn supplies(&mut self, host: &dyn ClientHost, counts: &HashMap<usize, u32>, held: Option<usize>, gliding: bool) -> Vec<Supply> {
+        let count = |this: &Self, ids: &[&str]| -> u32 { counts.iter().filter(|(k, _)| ids.contains(&this.items[**k].id.as_str())).map(|(_, n)| n).sum() };
+        let mut out: Vec<Supply> = held.map(|k| Supply { item: k, count: counts[&k] }).into_iter().collect();
+        let bow = count(self, &["minecraft:bow", "minecraft:crossbow"]) > 0;
+        for (ids, always) in [
+            (&["minecraft:arrow", "minecraft:spectral_arrow", "minecraft:tipped_arrow"][..], bow),
+            (&["minecraft:firework_rocket"], gliding),
+            (&["minecraft:torch"], false),
+            (&["minecraft:totem_of_undying"], false),
+        ] {
+            let n = count(self, ids);
+            if held.is_some_and(|k| ids.contains(&self.items[k].id.as_str())) || n == 0 && !always {
+                continue;
+            }
+            // Arrows without a bow are only luggage.
+            if ids[0] == "minecraft:arrow" && !bow {
+                continue;
+            }
+            let Some(item) = Identifier::parse(ids[0]).ok().and_then(|id| host.item_key(&id)) else { continue };
+            let item = self.kind(host, &ItemStack::of(item));
+            out.push(Supply { item, count: n });
+        }
+        out
+    }
+    /// Looks at some of the ground around the player for spots where monsters can appear.
+    pub fn scan(&mut self, host: &dyn ClientHost, marks: &mut Marks, radius: i32) {
+        let Some(level) = host.level(host.dimension()) else { return };
+        let [.., y, _] = self.world.pos;
+        let heights = [y - DOWN, y + UP];
+        let mut found = Vec::new();
+        for [x, z] in marks.columns(self.world.pos, radius) {
+            found.clear();
+            // From the bottom up, so every block is looked at once.
+            let mut below = self.ground(host, level, [x, heights[0] - 1, z]);
+            let mut here = self.ground(host, level, [x, heights[0], z]);
+            for y in heights[0]..=heights[1] {
+                let above = self.ground(host, level, [x, y + 1, z]);
+                if below.floor && here.open && above.open {
+                    let light = |layer| level.brightness(host, layer, [x, y, z]);
+                    if let (Some(block), Some(sky)) = (light(LightLayer::Block), light(LightLayer::Sky))
+                        && let Some(kind) = dark(block, sky, &self.world.dimension)
+                    {
+                        found.push((y, kind));
+                    }
+                }
+                (below, here) = (here, above);
+            }
+            marks.column([x, z], heights, &found);
+        }
+    }
+    fn ground(&mut self, host: &dyn ClientHost, level: LevelRef, at: [i32; 3]) -> Ground {
+        let Some(state) = level.block_state(host, at) else { return Ground::default() };
+        if let Some(known) = self.ground.get(&state) {
+            return *known;
+        }
+        let block = level.block(host, at);
+        let name = block.map(|b| b.id(host)).unwrap_or_default();
+        let name = name.strip_prefix("minecraft:").unwrap_or(&name);
+        let never = matches!(name, "bedrock" | "barrier" | "ice") || ["leaves", "glass", "copper_grate"].iter().any(|n| name.ends_with(n));
+        // Things with power and rails keep monsters from appearing in them.
+        let wired = ["redstone_wire", "redstone_torch", "redstone_wall_torch", "lever", "tripwire"].contains(&name) || name.ends_with("_button") || name.ends_with("_pressure_plate");
+        let [x, y, z] = at.map(f64::from);
+        let inside = [x + 0.01, y + 0.01, z + 0.01, x + 0.99, y + 0.99, z + 0.99];
+        let ground = Ground {
+            floor: !never && level.block_face_sturdy(host, at, BlockFace::Up, SupportType::Full) == Some(true) && host.block_states().light_emission(state).is_none_or(|l| l < 14),
+            open: !wired
+                && level.collision_boxes(host, inside).is_some_and(|b| b.is_empty())
+                && level.fluid_state(host, at).is_none_or(FluidState::is_empty)
+                && block.and_then(|b| host.block_in_tag(b, "minecraft:prevent_mob_spawning_inside")) != Some(true),
+        };
+        self.ground.insert(state, ground);
+        ground
     }
     /// `None` while the game shows no food bar: in creative, as a spectator, or on a mount with hearts.
     fn food(&self, host: &dyn ClientHost, player: PlayerRef) -> Option<Food> {
@@ -106,9 +260,14 @@ impl Reader {
         self.names.insert(key, name.clone());
         name
     }
-    /// The player may have changed language.
-    pub fn forget_names(&mut self) {
+    /// Another world. The player may also have changed language.
+    pub fn forget(&mut self) {
         self.names.clear();
+        self.items.clear();
+        self.gained.clear();
+        self.world.supplies.clear();
+        self.pack = Pack::default();
+        self.pack.hush(40);
     }
 }
 /// Nutrition, saturation and whether it can always be eaten, for a stack that is food.
@@ -146,6 +305,7 @@ pub struct Screen<'a> {
     pub host: &'a dyn ClientHost,
     pub draw: &'a mut dyn DrawContext,
     pub stacks: &'a [ItemStack],
+    pub items: &'a [Item],
 }
 impl Canvas for Screen<'_> {
     fn fill(&mut self, rect: [f32; 4], argb: u32) {
@@ -171,6 +331,11 @@ impl Canvas for Screen<'_> {
             self.draw.item_stack(stack, at, size);
         }
     }
+    fn item(&mut self, n: usize, at: [f32; 2], size: f32) {
+        if let Some(item) = self.items.get(n) {
+            self.draw.item_stack(&item.stack, at, size);
+        }
+    }
     fn clip(&mut self, rect: [f32; 4]) {
         let _ = self.draw.push_clip(rect);
     }
@@ -183,6 +348,18 @@ impl Canvas for Screen<'_> {
     }
 }
 
+/// The flames of burning, lower than the game's own. Its corners are laid out half the view's depth ahead.
+pub fn low_fire(draw: &mut dyn CameraDrawContext) {
+    for (dx, angle) in [(0.24_f32, -10_f32), (-0.24, 10.)] {
+        let (s, c) = angle.to_radians().sin_cos();
+        // Each sheet stands half the view's depth and turns about the middle; then it moves to its side, and half
+        // its height lower than vanilla's place.
+        let corner = |x: f32, y: f32| [x * c - 0.5 * s + dx, y - 0.5, -0.5];
+        let corners = [corner(-0.5, -0.5), corner(0.5, -0.5), corner(0.5, 0.5), corner(-0.5, 0.5)];
+        // Inside the sheet: a coordinate of exactly 1 wraps round to 0.
+        draw.sprite("block/fire_1", corners, [[0.999, 0.999], [0.001, 0.999], [0.001, 0.001], [0.999, 0.001]], 0xE5FF_FFFF);
+    }
+}
 /// The menu's sounds are the game's own, kept quiet.
 pub fn play(host: &dyn ClientHost, snd: Snd) {
     let (name, volume, pitch) = match snd {

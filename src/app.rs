@@ -28,6 +28,28 @@ pub struct World {
     /// While the game shows a food bar.
     pub food: Option<Food>,
     pub death: Option<At>,
+    /// The player's own world, not somebody else's server.
+    pub own: bool,
+    pub supplies: Vec<Supply>,
+    /// Empty inventory slots.
+    pub free: u32,
+    /// How far down the game's boss bars reach.
+    pub bars: f32,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Supply {
+    /// Which item, for `Painter::item`.
+    pub item: usize,
+    pub count: u32,
+}
+/// A line of the pickup list.
+struct Picked {
+    item: usize,
+    name: String,
+    count: u32,
+    age: f32,
+    /// Time since the count last went up.
+    bump: f32,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Food {
@@ -95,6 +117,8 @@ const INSET: f32 = 6.;
 const ROW: Id = id("row");
 const OPT: Id = id("opt");
 const EL: Id = id("element");
+/// The most lines the pickup list shows.
+const PICKED: usize = 6;
 const SAMPLE_GEAR: [(&str, Gear); 2] = [("item/diamond_chestplate", Gear { left: 400, max: 500 }), ("item/diamond_pickaxe", Gear { left: 1200, max: 1500 })];
 
 pub struct App {
@@ -123,6 +147,8 @@ pub struct App {
     from: [f32; 2],
     before: Doc,
     rects: [Option<[f32; 4]>; ELEMENTS],
+    /// What each element measured while it last had something to say.
+    size: [[f32; 2]; ELEMENTS],
     /// How far each element makes room for the ones before it in its corner.
     push: [f32; ELEMENTS],
     guide: [Option<f32>; 2],
@@ -144,6 +170,11 @@ pub struct App {
     calm: u32,
     /// How much closer the view is, and how fast that changes.
     zoom: [f32; 2],
+    /// How far fullbright has come up, 0 to 1.
+    glow: f32,
+    feed: Vec<Picked>,
+    /// Features the player has not looked at since an update brought them.
+    fresh: [bool; COUNT],
     toast: Option<(String, f32)>,
     jobs: Vec<(f32, usize, bool)>,
     pub acts: Vec<Act>,
@@ -154,9 +185,9 @@ impl App {
     pub fn new(doc: Doc, welcome: bool) -> Self {
         Self {
             doc, book: Book::default(), undo: Vec::new(), open: false, p: 0., welcome, card: false, wp: 0., preset: 1, sel: COORDS, sel_t: 9., dir: 1., query: String::new(),
-            scroll: [0.; 2], bar: 0., reveal: None, drag: None, grab: [0.; 2], from: [0.; 2], before: doc, rects: [None; ELEMENTS], push: [0.; ELEMENTS],
+            scroll: [0.; 2], bar: 0., reveal: None, drag: None, grab: [0.; 2], from: [0.; 2], before: doc, rects: [None; ELEMENTS], size: [[0.; 2]; ELEMENTS], push: [0.; ELEMENTS],
             guide: [None; 2], guide_at: [0.; 2], row_hover: None, el_hover: None, typed: 9., binding: None, keys: std::array::from_fn(|i| Cap { label: key_label(KEYS[i].default), changed: false }),
-            naming: None, kept: false, spot_hover: None, want_mark: false, calm: 0, zoom: [1., 0.], toast: None, jobs: Vec::new(), acts: Vec::new(), sounds: Vec::new(),
+            naming: None, kept: false, spot_hover: None, want_mark: false, calm: 0, zoom: [1., 0.], glow: 0., feed: Vec::new(), fresh: [false; COUNT], toast: None, jobs: Vec::new(), acts: Vec::new(), sounds: Vec::new(),
         }
     }
     pub fn reduced(&self) -> bool {
@@ -206,6 +237,7 @@ impl App {
         self.play(if self.doc.on[i] { Snd::On } else { Snd::Off });
     }
     fn pick(&mut self, i: usize) {
+        self.fresh[i] = false;
         if i != self.sel {
             self.dir = if i > self.sel { 1. } else { -1. };
             self.finish_naming();
@@ -214,6 +246,11 @@ impl App {
     }
     fn shown(&self, i: usize) -> bool {
         if self.welcome { PRESETS[self.preset].on[i] } else { self.doc.on[i] }
+    }
+
+    /// Shown, or shown for a moment because the mouse is on its row.
+    pub fn showing(&self, i: usize) -> bool {
+        self.shown(i) || self.open && self.row_hover == Some(i)
     }
 
     // ---- What the game tells us ------------------------------------------
@@ -346,9 +383,11 @@ impl App {
     pub fn enter(&mut self, book: Book) {
         (self.book, self.naming) = (book, None);
         self.undo.clear();
+        self.feed.clear();
         if self.doc.seen < NEWS && !self.welcome {
             self.doc.seen = NEWS;
-            self.toast = Some((format!("New: {} marks a spot, hold {} to zoom", self.keys[MARK_KEY].label, self.keys[ZOOM_KEY].label), -2.));
+            LATER.into_iter().for_each(|i| self.fresh[i] = true);
+            self.toast = Some((format!("New: fullbright, compass and more. Press {}", self.keys[MENU_KEY].label), -2.));
             self.acts.push(Act::Save);
         }
     }
@@ -393,6 +432,39 @@ impl App {
             self.book.settled = world.death.clone();
             self.acts.push(Act::Save);
         }
+    }
+    /// The key of a feature that is switched on and off while playing.
+    pub fn press(&mut self, i: usize, own: bool) {
+        let name = FEATURES[i].name;
+        if i == BRIGHT && !own {
+            self.toast = Some((format!("{name} only works in your own worlds"), 0.));
+            self.play(Snd::Off);
+            return;
+        }
+        self.flip(i);
+        self.toast = Some((format!("{name} {}", if self.doc.on[i] { "on" } else { "off" }), 1.8));
+        self.acts.push(Act::Save);
+    }
+    /// The player picked something up.
+    pub fn picked(&mut self, item: usize, name: String, count: u32) {
+        let stay = f32::from(self.doc.get(PICKS, "stay"));
+        if let Some(p) = self.feed.iter_mut().find(|p| p.item == item && p.age < stay) {
+            (p.count, p.age, p.bump) = (p.count + count, p.age.min(0.3), 0.);
+            return;
+        }
+        self.feed.push(Picked { item, name, count, age: 0., bump: 9. });
+        // The oldest makes room.
+        let live = self.feed.iter().filter(|p| p.age < stay).count();
+        if live > PICKED && let Some(p) = self.feed.iter_mut().find(|p| p.age < stay) {
+            p.age = stay;
+        }
+    }
+    /// Every frame: fullbright comes up and goes down instead of jumping. Returns how strong it is now, 0 to 1.
+    pub fn glow(&mut self, dt: f32, own: bool) -> f32 {
+        let to = if own && self.showing(BRIGHT) { f32::from(self.doc.get(BRIGHT, "by")) / 100. } else { 0. };
+        let most = if self.reduced() { 1. } else { dt.clamp(0., 0.05) / 0.4 };
+        self.glow += (to - self.glow).clamp(-most, most);
+        self.glow
     }
     /// Every frame, whether anything is drawn or not.
     pub fn look(&mut self, dt: f32, held: bool) {
@@ -452,6 +524,9 @@ impl App {
         p.m.reduced = self.reduced();
         self.typed += dt;
         self.sel_t += dt;
+        let stay = f32::from(self.doc.get(PICKS, "stay"));
+        self.feed.iter_mut().for_each(|p| (p.age, p.bump) = (p.age + dt, p.bump + dt));
+        self.feed.retain(|p| p.age < stay + 0.4);
         let mut due = Vec::new();
         self.jobs.retain_mut(|job| {
             job.0 -= dt;
@@ -477,7 +552,7 @@ impl App {
         self.hunger(p, world);
         self.spot_hover = None;
         self.el_hover = None;
-        self.push = self.stack(world.icons);
+        self.push = self.stack(world);
         let drag = self.drag;
         for i in (0..ELEMENTS).filter(|&i| Some(i) != drag) {
             self.element(p, world, i);
@@ -560,7 +635,7 @@ mod tests {
         assert!(r.shows("Cherry Grove, facing east") && r.shows("5:09 am") && r.shows("Day 14") && !r.shows("Daybreak"));
         r.app.opened();
         r.run(600, FAR);
-        for f in FEATURES.iter().take(6) {
+        for f in FEATURES.iter().take(5) {
             assert!(r.shows(f.name), "{}", f.name);
         }
         assert!(r.app.key("key.keyboard.right.shift", false, false, "key.keyboard.right.shift"));
@@ -916,7 +991,7 @@ mod tests {
         r.app.doc = Doc::read("moved=1\n");
         r.app.enter(Book::default());
         r.run(1000, AWAY);
-        assert!(r.shows("New: B marks a spot, hold C to zoom"));
+        assert!(r.shows("New: fullbright, compass and more. Press Right Shift"));
         assert_eq!(Doc::read(&r.app.doc.write()).seen, NEWS);
     }
     #[test]
@@ -926,6 +1001,109 @@ mod tests {
         assert!(r.app.book.spots.is_empty());
         r.app.undo();
         assert!(r.app.book.spots.is_empty(), "undo never brings back another world's");
+    }
+    /// The compass strip's texts, left to right.
+    fn strip(r: &Rig) -> Vec<String> {
+        let names = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
+        let mut on: Vec<_> = r.paper.texts.iter().filter(|t| t.1[1] < 24. && names.contains(&t.0.as_str())).collect();
+        on.sort_by(|a, b| a.1[0].total_cmp(&b.1[0]));
+        on.into_iter().map(|t| t.0.clone()).collect()
+    }
+    #[test]
+    fn the_compass_turns_with_you() {
+        let mut r = Rig::new(false);
+        r.app.doc.on[COMPASS] = true;
+        r.world.yaw = -90.;
+        r.run(800, AWAY);
+        assert_eq!(strip(&r), ["NE", "E", "SE"]);
+        let x = r.find("E")[0];
+        assert!((x + 2.5 - 480.).abs() < 1.5, "east is in the middle: {x}");
+        r.world.yaw = 180.;
+        r.run(100, AWAY);
+        assert_eq!(strip(&r), ["NW", "N", "NE"]);
+        r.world.bars = 19.;
+        r.run(800, AWAY);
+        assert!(r.find("N")[1] > 24., "boss bars push it down");
+    }
+    #[test]
+    fn the_compass_points_at_waypoints_and_keeps_the_last_death_in_view() {
+        let mut r = with_spot();
+        r.app.doc.on[COMPASS] = true;
+        r.world.yaw = -90.;
+        let gems = |r: &Rig, c: u32| r.paper.fills.iter().filter(|f| f.1 & 0xFF_FFFF == c && f.0[1] < 34.).map(|f| f.0[0] + f.0[2] / 2.).collect::<Vec<_>>();
+        let ink = INKS[usize::from(r.app.book.spots[0].ink)];
+        r.run(800, AWAY);
+        assert!(gems(&r, ink).iter().any(|x| (x - 480.).abs() < 1.5), "straight ahead");
+        r.world.yaw = 90.;
+        r.world.death = Some(At { pos: [-1697, 71, 799], dimension: "minecraft:overworld".into() });
+        r.run(100, AWAY);
+        assert!(gems(&r, EMBER).iter().any(|x| (x - 480.).abs() > 75.), "behind you, so at an end");
+    }
+    #[test]
+    fn supplies_say_what_is_left() {
+        let mut r = Rig::new(false);
+        r.app.doc.on[SUPPLIES] = true;
+        (r.world.supplies, r.world.free) = (vec![Supply { item: 0, count: 412 }, Supply { item: 1, count: 0 }], 7);
+        r.run(800, AWAY);
+        assert!(r.shows("412") && r.shows("7 free"));
+        assert_eq!(r.paper.texts.iter().find(|t| t.0 == "0").unwrap().2 & 0xFF_FFFF, EMBER, "out of arrows");
+        r.world.free = 0;
+        r.run(50, AWAY);
+        assert!(r.shows("Full"));
+    }
+    #[test]
+    fn pickups_add_up_and_leave() {
+        let mut r = Rig::new(false);
+        r.app.picked(3, "Oak Log".into(), 2);
+        r.run(400, AWAY);
+        assert!(r.shows("+2") && r.shows("Oak Log"));
+        r.app.picked(3, "Oak Log".into(), 5);
+        r.app.picked(4, "Dirt".into(), 1);
+        r.run(400, AWAY);
+        assert!(r.shows("+7") && r.shows("+1") && r.app.feed.len() == 2);
+        r.run(6000, AWAY);
+        assert!(r.app.feed.is_empty() && !r.shows("Dirt") && !r.shows("Cobblestone"), "and no sample either");
+        (0..20).for_each(|i| r.app.picked(i, "Thing".into(), 1));
+        assert_eq!(r.app.feed.iter().filter(|p| p.age == 0.).count(), PICKED);
+    }
+    #[test]
+    fn an_empty_panel_never_shows_its_sample_while_playing() {
+        let mut r = Rig::new(false);
+        r.world.gear = vec![Gear { left: 33, max: 100 }];
+        r.run(800, AWAY);
+        assert!(r.shows("33"));
+        r.world.gear.clear();
+        for _ in 0..30 {
+            r.run(16, AWAY);
+            assert!(!r.shows("400") && !r.shows("1200"));
+        }
+    }
+    #[test]
+    fn fullbright_comes_up_smoothly_and_only_at_home() {
+        let mut app = App::new(Doc::default(), false);
+        assert_eq!(app.glow(0.016, true), 0.);
+        app.press(BRIGHT, true);
+        let first = app.glow(0.016, true);
+        assert!(first > 0. && first < 0.1);
+        (0..40).for_each(|_| _ = app.glow(0.016, true));
+        assert_eq!(app.glow(0.016, true), 1.);
+        (0..40).for_each(|_| _ = app.glow(0.016, false));
+        assert_eq!(app.glow(0.016, false), 0., "on somebody else's server it goes out");
+        app.press(BRIGHT, false);
+        assert!(app.doc.on[BRIGHT], "and the key changes nothing there");
+        assert_eq!(app.toast.as_ref().unwrap().0, "Fullbright only works in your own worlds");
+    }
+    #[test]
+    fn the_menu_says_why_fullbright_does_nothing() {
+        let mut r = Rig::new(false);
+        r.app.opened();
+        r.app.pick(BRIGHT);
+        r.run(800, FAR);
+        let told = |r: &Rig| r.paper.texts.iter().any(|t| t.0.starts_with("Only in your own worlds"));
+        assert!(told(&r));
+        r.world.own = true;
+        r.run(100, FAR);
+        assert!(!told(&r));
     }
     #[test]
     fn keys_have_readable_names() {

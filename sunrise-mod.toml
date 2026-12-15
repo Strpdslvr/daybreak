@@ -1,6 +1,6 @@
 id = "daybreak"
 name = "Daybreak"
-version = "0.2.0"
+version = "0.3.0"
 description = "What you need on screen, in one menu that is nice to use"
 authors = ["StripedSilver"]
 license = "MIT"
@@ -12,3 +12,12 @@ side = "client"
 [native]
 game = "26.3"
 sunrise = "94256510f74e6843754e0a93fd9e4da7e45b1056"
+
+# Fullbright. The game has no hook for brightness, so this raises the strength of night vision it lights the world with.
+# Only on this screen: the effect itself, the server and other players never hear of it.
+[[native.mixin]]
+id = "fullbright"
+target = "sunrise_client::game::sculk::Game<'_>::night_vision_intensity"
+kind = "RETURN"
+helper = "src/mixins/fullbright.rs"
+bindings = [{ name = "value", ty = "f32", value = "$value" }]

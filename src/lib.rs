@@ -1,23 +1,35 @@
 //! Daybreak: a survival client mod for Sunrise. This file connects the game's hooks to the menu.
 mod app;
+mod dark;
 mod doc;
 mod features;
 mod game;
 mod motion;
+mod pack;
 mod paint;
 mod sky;
 mod spots;
 
 use app::{Act, App};
+use dark::Marks;
 use doc::Doc;
-use features::{KEYS, MARK_KEY, MENU_KEY, ZOOM_KEY};
-use game::{Reader, Screen};
+use features::{BRIGHT, BRIGHT_KEY, EFFECTS, FIRE, KEYS, LIGHT, LIGHT_KEY, MARK_KEY, MENU_KEY, PICKS, SUPPLIES, ZOOM, ZOOM_KEY};
+use game::{Reader, Screen, Want};
 use mod_api::*;
 use motion::Motion;
 use paint::{AWAY, INKS, Painter, Pointer};
 use spots::Book;
 use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::{fs, path::PathBuf, time::Instant};
+
+/// How strong fullbright is, as the bits of an `f32`. The game reads it while it draws.
+static GLOW: AtomicU32 = AtomicU32::new(0);
+/// Called from inside the game (`src/mixins/fullbright.rs`) with the night vision it would light the world with. That
+/// light is 60% grey at 1, so full white takes a little more.
+pub fn night_vision(value: f32) -> f32 {
+    value.max(f32::from_bits(GLOW.load(Ordering::Relaxed)) / 0.6)
+}
 
 const ID: &str = "daybreak";
 const HUD: &str = "daybreak:hud";
@@ -27,6 +39,7 @@ struct Day {
     motion: Motion,
     mouse: Pointer,
     reader: Reader,
+    marks: Marks,
     last: Option<Instant>,
     file: PathBuf,
     /// This world's waypoints; `None` until we know which world it is.
@@ -45,6 +58,8 @@ thread_local! {
     static DAY: RefCell<Option<Day>> = const { RefCell::new(None) };
     /// Read by the game while we may be drawing, so it stays out of `DAY`.
     static BLUR: Cell<f32> = const { Cell::new(0.) };
+    /// How far down the boss bars of this frame reach; the game draws them before our layer.
+    static BARS: Cell<f32> = const { Cell::new(0.) };
 }
 fn with<R>(f: impl FnOnce(&mut Day) -> R) -> Option<R> {
     DAY.with_borrow_mut(|d| d.as_mut().map(f))
@@ -59,7 +74,7 @@ impl Day {
         let saved = fs::read_to_string(&file).ok();
         let doc = saved.as_deref().map(Doc::read).unwrap_or_default();
         let mut day = Self {
-            app: App::new(doc, saved.is_none()), motion: Motion::default(), mouse: Pointer::default(), reader: Reader::default(),
+            app: App::new(doc, saved.is_none()), motion: Motion::default(), mouse: Pointer::default(), reader: Reader::default(), marks: Marks::default(),
             last: None, file, book: None, world: String::new(), key: String::new(), open: false, settled: 0,
         };
         day.read_keys(host);
@@ -102,13 +117,14 @@ impl Day {
         if !self.reader.frame(host) {
             return;
         }
+        self.reader.world.bars = BARS.take();
         let now = Instant::now();
         let dt = self.last.replace(now).map_or(0., |l| (now - l).as_secs_f32());
         self.motion.begin(dt);
         self.mouse.begin(mouse);
         let size = draw.size();
         let px = host.gui_scale().unwrap_or(2).max(1) as f32;
-        let mut screen = Screen { host, draw, stacks: &self.reader.stacks };
+        let mut screen = Screen { host, draw, stacks: &self.reader.stacks, items: &self.reader.items };
         self.app.frame(&mut Painter::new(&mut screen, &mut self.motion, &mut self.mouse, px, size), &self.reader.world);
         self.mouse.end();
         let mut sounds = std::mem::take(&mut self.app.sounds);
@@ -138,7 +154,8 @@ impl Hooks for Daybreak {
     fn client_player_logging_in(&self, _: &mut dyn ClientHost, _: &mut ClientPlayerLoggingInEvent) {
         with(|d| {
             d.settled = 0;
-            d.reader.forget_names();
+            d.reader.forget();
+            d.marks.clear();
         });
     }
     fn client_player_logging_out(&self, _: &mut dyn ClientHost, _: &mut ClientPlayerLoggingOutEvent) {
@@ -151,8 +168,21 @@ impl Hooks for Daybreak {
     }
     fn client_tick_post(&self, host: &mut dyn ClientHost, _: &mut ClientTickPostEvent) {
         with(|d| {
-            let shown = d.app.doc.on[features::EFFECTS];
-            d.reader.tick(host, shown);
+            // The menu shows these with the player's own things before they are switched on.
+            let (arranging, on) = (d.app.busy(), &d.app.doc.on);
+            let want = Want { effects: on[EFFECTS], supplies: on[SUPPLIES] || arranging, picks: on[PICKS] };
+            let dimension = d.reader.world.dimension.clone();
+            d.reader.tick(host, want);
+            if d.reader.world.dimension != dimension {
+                d.marks.clear();
+            }
+            for (item, name, count) in std::mem::take(&mut d.reader.gained) {
+                d.app.picked(item, name, count);
+            }
+            if d.app.showing(LIGHT) {
+                let radius = i32::from(d.app.doc.get(LIGHT, "far"));
+                d.reader.scan(host, &mut d.marks, radius);
+            }
             d.find_book(host);
             if d.book.is_some() {
                 d.app.tick(&d.reader.world);
@@ -165,6 +195,7 @@ impl Hooks for Daybreak {
         let pressed = host.consume_click(ID, KEYS[MENU_KEY].id);
         let mark = host.consume_click(ID, KEYS[MARK_KEY].id);
         let zoom = host.is_down(ID, KEYS[ZOOM_KEY].id);
+        let switches = [(BRIGHT, BRIGHT_KEY), (LIGHT, LIGHT_KEY)].map(|(i, k)| (i, host.consume_click(ID, KEYS[k].id)));
         let playing = host.playing() && host.local_player().is_some();
         let open = ours(host);
         // The game's folder cannot be read before there is a world.
@@ -173,7 +204,13 @@ impl Hooks for Daybreak {
             DAY.set(Some(day));
         }
         let Some((want, acts)) = with(|d| {
-            d.app.look(e.elapsed.as_secs_f32(), zoom && playing);
+            let dt = e.elapsed.as_secs_f32();
+            d.app.look(dt, zoom && playing);
+            for (i, _) in switches.into_iter().filter(|s| s.1 && playing) {
+                d.app.press(i, d.reader.world.own);
+            }
+            GLOW.store(d.app.glow(dt, d.reader.world.own).to_bits(), Ordering::Relaxed);
+            d.marks.step(dt, d.reader.world.pos, d.app.showing(LIGHT), d.app.reduced());
             if mark && playing {
                 d.find_book(host);
                 if d.book.is_some() {
@@ -228,12 +265,45 @@ impl Hooks for Daybreak {
     }
     fn mouse_scrolling(&self, host: &mut dyn ClientHost, e: &mut MouseScrollingEvent) -> Flow {
         let held = host.is_down(ID, KEYS[ZOOM_KEY].id) && e.scroll[1] != 0.;
-        if held && with(|d| d.app.doc.on[features::ZOOM].then(|| d.app.zoom_by(e.scroll[1] > 0.))).flatten().is_some() { Flow::Cancel } else { Flow::Continue }
+        if held && with(|d| d.app.doc.on[ZOOM].then(|| d.app.zoom_by(e.scroll[1] > 0.))).flatten().is_some() { Flow::Cancel } else { Flow::Continue }
+    }
+
+    fn submit_custom_geometry(&self, _: &dyn ClientHost, e: &mut SubmitCustomGeometryEvent<'_>) {
+        let quads = with(|d| {
+            if d.marks.is_empty() {
+                return Vec::new();
+            }
+            let night = d.app.doc.is(LIGHT, "night");
+            let quad = |p: dark::Patch| WorldQuad::new(p.corners, ((p.alpha * 255.) as u32) << 24 | p.color, WorldDepth::Tested);
+            d.marks.patches(e.view.camera, night).into_iter().map(quad).collect()
+        });
+        if let Some(quads) = quads.filter(|q| !q.is_empty()) {
+            // Other mods share this space; when it is full the marks wait for the next frame.
+            let room = e.draw.usage();
+            let room = room.quad_capacity.saturating_sub(room.quads) as usize;
+            let _ = e.draw.quads(&quads[..quads.len().min(room)]);
+        }
+    }
+    fn extract_block_screen_effect(&self, _: &dyn ClientHost, e: &mut ExtractBlockScreenEffectEvent) -> Flow {
+        if e.effect == BlockScreenEffect::Fire && with(|d| d.app.doc.on[FIRE]) == Some(true) {
+            e.custom_draw = true;
+            return Flow::Cancel;
+        }
+        Flow::Continue
+    }
+    fn block_screen_effect_draw(&self, _: &dyn ClientHost, e: &mut BlockScreenEffectDrawEvent<'_>) {
+        if e.effect == BlockScreenEffect::Fire && with(|d| d.app.doc.on[FIRE] && d.app.doc.get(FIRE, "how") == 0) == Some(true) {
+            game::low_fire(e.draw);
+        }
+    }
+    fn customize_boss_event_progress(&self, _: &dyn ClientHost, e: &mut CustomizeBossEventProgressEvent<'_>) -> Flow {
+        BARS.set(BARS.get().max(e.y as f32 + 7.));
+        Flow::Continue
     }
 
     fn gui_layer_pre(&self, _: &dyn ClientHost, e: &mut GuiLayerPreEvent<'_>) -> Flow {
         // Our list of effects replaces the game's icons.
-        if e.layer == "minecraft:effects" && with(|d| d.app.doc.on[features::EFFECTS] && !d.app.welcome) == Some(true) { Flow::Cancel } else { Flow::Continue }
+        if e.layer == "minecraft:effects" && with(|d| d.app.doc.on[EFFECTS] && !d.app.welcome) == Some(true) { Flow::Cancel } else { Flow::Continue }
     }
     fn gui_layer_draw(&self, host: &dyn ClientHost, e: &mut GuiLayerDrawEvent<'_>) {
         // While our screen is open it draws these itself, sharp, over the blur.

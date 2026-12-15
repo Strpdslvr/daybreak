@@ -330,6 +330,8 @@ impl App {
                     }
                     None => p.text(f.name, 29., 6., c, 1.),
                 }
+                let new = p.m.ease(part(rid, "new"), f32::from(u8::from(self.fresh[i])), 12.);
+                p.fill(33. + p.width(f.name), 8., 3., 3., AMBER, new * (0.75 + 0.25 * (p.m.now * 4.).sin()));
                 p.pop();
                 if !f.fixed {
                     let z = if live { p.zone(sid, w - 32., 1., 30., 18.) } else { Zone::default() };
@@ -397,6 +399,17 @@ impl App {
                     }
                     Kind::Death => {
                         self.death_rows(p, &mut rows, world, w);
+                        continue;
+                    }
+                    Kind::Held => {
+                        if !world.own {
+                            rows.start(p);
+                            let lines = p.wrap("Only in your own worlds. Sunrise keeps other people's servers as dark as they are.", w - 24.);
+                            for (n, line) in lines.iter().enumerate() {
+                                p.text(line, 12., n as f32 * 10., SNOW, 0.85);
+                            }
+                            rows.end(p, lines.len() as f32 * 10. + 8.);
+                        }
                         continue;
                     }
                     _ => {}
@@ -477,7 +490,7 @@ impl App {
                 p.text(&value, right - p.width(&value), 4., if held { AMBER } else { SNOW }, 1.);
                 self.slider(p, rid, right - room, sw, [min, max, step], f, n);
             }
-            Kind::Presets | Kind::Spots | Kind::Death => {}
+            Kind::Presets | Kind::Spots | Kind::Death | Kind::Held => {}
         }
         p.pop();
         if under { 32. } else { 19. }
@@ -844,6 +857,127 @@ impl App {
                 }
                 [w, 8.]
             }
+            COMPASS => {
+                const W: f32 = 172.;
+                const SEEN: f32 = 80.;
+                let marks = d.is(COMPASS, "marks");
+                if !dry {
+                    // Where a direction is on the strip, and how clear: it fades toward the ends.
+                    let spot = |way: f32| {
+                        let off = (way - world.yaw + 180.).rem_euclid(360.) - 180.;
+                        (W / 2. + off / SEEN * (W / 2. - 4.), 1. - (off.abs() / SEEN).powi(3))
+                    };
+                    for n in 0..24 {
+                        let (x, a) = spot(n as f32 * 15.);
+                        if a <= 0. {
+                            continue;
+                        }
+                        match n {
+                            0 | 6 | 12 | 18 => {
+                                let t = ["S", "W", "N", "E"][n / 6];
+                                p.text_sh(t, x - p.width(t) / 2., 0., c, a);
+                            }
+                            3 | 9 | 15 | 21 => {
+                                let t = ["SW", "NW", "NE", "SE"][n / 6];
+                                p.text_sh(t, x - p.width(t) / 2., 0., ASH, a * 0.8);
+                            }
+                            _ => p.fill(x - 0.5, 2., 1., 4., ASH, a * 0.5),
+                        }
+                    }
+                    p.fill(W / 2. - 0.5, 9., 1., if marks { 7. } else { 2. }, AMBER, 1.);
+                    let way = |at: &At| {
+                        let (x, z) = (f64::from(at.pos[0]) + 0.5 - world.eye[0], f64::from(at.pos[2]) + 0.5 - world.eye[2]);
+                        ((-x).atan2(z).to_degrees() as f32, x.hypot(z))
+                    };
+                    let here = |at: &At| at.dimension == world.dimension;
+                    if marks && self.shown(SPOTS) {
+                        let mut near: Vec<_> = self.book.spots.iter().filter(|s| here(&s.at)).map(|s| (way(&s.at), s.ink)).filter(|s| s.0.1 > 2.).collect();
+                        near.sort_by(|a, b| b.0.1.total_cmp(&a.0.1));
+                        for ((way, _), ink) in near {
+                            let (x, a) = spot(way);
+                            if a > 0. {
+                                gem(p, x, 13., INKS[usize::from(ink) % INKS.len()], a, 0.);
+                            }
+                        }
+                    }
+                    // The way back to your things stays in view, at the end you should turn to.
+                    if marks && self.shown(DEATH) && let Some(at) = self.death(world).filter(|at| here(at)) {
+                        let (x, a) = spot(way(at).0);
+                        p.bits(x.clamp(4., W - 4.) - 3.5, 10., SKULL, EMBER, a.max(0.6));
+                    }
+                }
+                [W, if marks { 17. } else { 11. }]
+            }
+            SUPPLIES => {
+                // Nothing to count yet: show what it would look like.
+                let sample = world.supplies.is_empty() && !d.is(SUPPLIES, "free");
+                let mut rows: Vec<(Option<usize>, &str, String, u32)> = Vec::new();
+                for s in &world.supplies {
+                    rows.push((Some(s.item), "", s.count.to_string(), if s.count == 0 { EMBER } else { c }));
+                }
+                if sample {
+                    rows.extend([(None, "item/arrow", "64".into(), c), (None, "block/torch", "32".into(), c)]);
+                }
+                if d.is(SUPPLIES, "free") {
+                    let (text, c) = if world.free == 0 { ("Full".to_owned(), EMBER) } else { (format!("{} free", world.free), c) };
+                    rows.push((None, "item/bundle", text, c));
+                }
+                let mut w = 0_f32;
+                for (n, (item, icon, text, c)) in rows.iter().enumerate() {
+                    let y = n as f32 * 17.;
+                    w = w.max(21. + p.width(text));
+                    if !dry {
+                        match item {
+                            Some(item) => p.item(*item, 0., y, 16.),
+                            None => p.icon(icon, 0., y, 1.),
+                        }
+                        say(p, text, 21., y + 4., *c, 1.);
+                    }
+                }
+                [w, rows.len() as f32 * 17. - 1.]
+            }
+            PICKS => {
+                let names = d.is(PICKS, "names");
+                let stay = f32::from(d.get(PICKS, "stay"));
+                let last = self.feed.iter().all(|f| f.age >= stay);
+                // Icon, name, count, how much of the line is there, and how far the count hops.
+                let mut rows: Vec<(Result<usize, &str>, &str, u32, f32, f32)> = Vec::new();
+                for f in &self.feed {
+                    // The last ones fold away with the whole list.
+                    let v = out_cubic(f.age / 0.18) * if last { 1. } else { 1. - out_cubic((f.age - stay) / 0.3) };
+                    rows.push((Ok(f.item), &f.name, f.count, if p.m.reduced { 1. } else { v }, if p.m.reduced { 0. } else { 1. - out_cubic(f.bump / 0.25) }));
+                }
+                if rows.is_empty() {
+                    rows.extend([(Err("block/oak_log"), "Oak Log", 3, 1., 0.), (Err("block/cobblestone"), "Cobblestone", 12, 1., 0.)]);
+                }
+                let (mut w, mut y) = (0_f32, 0.);
+                for (item, name, count, v, hop) in rows {
+                    let count = format!("+{count}");
+                    let tw = p.width(&count);
+                    w = w.max(21. + tw + if names { 5. + p.width(name) } else { 0. });
+                    if !dry {
+                        p.push((1. - v) * -12., y, 1., v);
+                        match item {
+                            // Items cannot fade, so they come once the line is nearly there.
+                            Ok(n) if v > 0.6 => p.item(n, 0., -hop * 2., 16.),
+                            Ok(_) => {}
+                            Err(icon) => p.icon(icon, 0., 0., 1.),
+                        }
+                        say(p, &count, 21., 4. - hop * 2., mix(c, AMBER, hop), 1.);
+                        if names {
+                            say(p, name, 26. + tw, 4., ASH, 1.);
+                        }
+                        p.pop();
+                    }
+                    y += 17. * v;
+                }
+                if dry {
+                    w = p.m.ease(id("picks-w"), w, 22.);
+                } else {
+                    w = p.m.peek(id("picks-w")).unwrap_or(w);
+                }
+                [w, (y - 1.).max(0.)]
+            }
             SPEED => {
                 let mut w = say(p, &world.fps.to_string(), 0., 0., c, 1.);
                 w = say(p, "fps", w + 4., 0., ASH, 1.);
@@ -895,16 +1029,19 @@ impl App {
             }
         }
     }
+    /// What the game itself draws there: effect icons in the top right corner, boss bars at the top.
+    fn taken(anchor: [f32; 2], world: &World) -> f32 {
+        if anchor == [1., 0.] { world.icons } else if anchor == [0.5, 0.] { world.bars } else { 0. }
+    }
     /// Elements hanging on the same corner keep 2 pixels apart, however tall they get. Sizes are last frame's.
-    pub(super) fn stack(&self, icons: f32) -> [f32; ELEMENTS] {
+    pub(super) fn stack(&self, world: &World) -> [f32; ELEMENTS] {
         let place = &self.doc.place;
         let mut order: Vec<usize> = (0..ELEMENTS).filter(|&i| self.rects[i].is_some() && self.drag != Some(i) && place[i].anchor[1] != 0.5).collect();
         order.sort_by(|&a, &b| place[a].offset[1].total_cmp(&place[b].offset[1]));
         let (mut push, mut placed) = ([0.; ELEMENTS], Vec::<([f32; 2], [f32; 4])>::new());
         for i in order {
             let (Place { anchor, offset: [x, y] }, Some([_, _, w, h])) = (place[i], self.rects[i]) else { continue };
-            // The game's own effect icons sit in the top right corner.
-            let mut at = y + if anchor == [1., 0.] { icons } else { 0. };
+            let mut at = y + Self::taken(anchor, world);
             for &(a, [px, py, pw, ph]) in &placed {
                 if a == anchor && x < px + pw && px < x + w && at < py + ph + 2. && py < at + h {
                     at = py + ph + 2.;
@@ -926,8 +1063,12 @@ impl App {
         let says = match i {
             GEAR => !world.gear.is_empty(),
             EFFECTS => !world.effects.is_empty(),
+            SUPPLIES => !world.supplies.is_empty() || d.is(SUPPLIES, "free"),
+            PICKS => self.feed.iter().any(|f| f.age < f32::from(d.get(PICKS, "stay"))),
             _ => true,
         };
+        // Folding away with nothing left to say: the plate stays as it was, without its sample.
+        let blank = !says && !arranging && (i != PICKS || self.feed.is_empty());
         let on = self.shown(i) && (says || arranging);
         let v = p.m.spring_from(part(eid, "v"), f32::from(u8::from(on)), 4.6, 0.78, 0.);
         let ghost = p.m.ease(part(eid, "ghost"), f32::from(u8::from(!on && self.open && self.row_hover == Some(i))), 18.);
@@ -935,7 +1076,10 @@ impl App {
             self.rects[i] = None;
             return;
         }
-        let [cw, ch] = self.content(p, world, i, c, true);
+        if !blank {
+            self.size[i] = self.content(p, world, i, c, true);
+        }
+        let [cw, ch] = self.size[i];
         let (pw, ph) = (cw + pad * 2., ch + pad * 2.);
         let (w, h) = (pw * scale, ph * scale);
         let Place { anchor: [ax, ay], offset: [ox, oy] } = d.place[i];
@@ -975,7 +1119,9 @@ impl App {
         }
         if z.up {
             if self.drag.take().is_some() {
-                self.drop_at(p, i, [tx, ty - if tx + w / 2. > p.w * 2. / 3. && ty + h / 2. < p.h / 3. { world.icons } else { 0. }], [w, h]);
+                let third = |v: f32, full: f32| if v < full / 3. { 0. } else if v > full * 2. / 3. { 1. } else { 0.5 };
+                let anchor = [third(tx + w / 2., p.w), third(ty + h / 2., p.h)];
+                self.drop_at(p, i, [tx, ty - Self::taken(anchor, world)], [w, h]);
             } else {
                 self.query.clear();
                 self.play(Snd::Click);
@@ -993,7 +1139,9 @@ impl App {
                 p.plate(0., 0., pw, ph, NIGHT, 0.78);
             }
             p.shift(pad, pad);
-            this.content(p, world, i, c, false);
+            if !blank {
+                this.content(p, world, i, c, false);
+            }
             p.pop();
             p.pop();
         };
