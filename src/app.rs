@@ -62,7 +62,7 @@ const INSET: f32 = 6.;
 const ROW: Id = id("row");
 const OPT: Id = id("opt");
 const EL: Id = id("element");
-const SAMPLE_GEAR: [(&str, Gear); 2] = [("item/diamond_chestplate", Gear { left: 402, max: 528 }), ("item/diamond_pickaxe", Gear { left: 1109, max: 1561 })];
+const SAMPLE_GEAR: [(&str, Gear); 2] = [("item/diamond_chestplate", Gear { left: 400, max: 500 }), ("item/diamond_pickaxe", Gear { left: 1200, max: 1500 })];
 
 pub struct App {
     pub doc: Doc,
@@ -521,7 +521,7 @@ mod tests {
         assert!(r.app.rects[GEAR].is_none() && r.app.rects[EFFECTS].is_none());
         r.app.opened();
         r.run(600, FAR);
-        assert!(r.app.rects[GEAR].is_some() && r.shows("402"), "shows an example to place");
+        assert!(r.app.rects[GEAR].is_some() && r.shows("400"), "shows an example to place");
     }
     #[test]
     fn every_page_draws_on_every_window() {

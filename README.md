@@ -29,7 +29,8 @@ Daybreak 0.1 is made for Sunrise Nightly 2026-11-20. The launcher says whether i
 ## Develop
 
 `scripts/dev.sh` builds with the Sunrise launcher's own Rust (`sunrise-launcher rust install`) and the
-[mod tool](https://playsunrise.net/docs/modding/start/install-tool).
+[newest mod tool from main](https://playsunrise.net/docs/modding/start/install-tool); the Nightly's older tool refuses
+`page.toml`.
 
 ```sh
 scripts/dev.sh build              # target/sunrise-mod/daybreak.smod
