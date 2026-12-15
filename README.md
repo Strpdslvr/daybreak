@@ -20,9 +20,11 @@ Daybreak only runs on your computer. It sends nothing to servers and automates n
 
 ## Install
 
-1. Download `daybreak-0.1.0.smod` from the [releases](https://gitlab.com/StripedSilver/daybreak/-/releases).
-2. In the Sunrise launcher, open **Mods > Installed > Add from source** and choose the file.
-3. Turn Daybreak on and play.
+1. In the Sunrise launcher, open **Mods > Installed > Add from source > Repository**.
+2. Paste `https://github.com/Strpdslvr/daybreak` and confirm the warning about unreviewed mods.
+3. Build when the launcher asks, then play.
+
+You can also choose **Local .smod file** with the file from the [releases](https://gitlab.com/StripedSilver/daybreak/-/releases).
 
 Daybreak 0.1 is made for Sunrise Nightly 2026-11-20. The launcher says whether it fits another build.
 
