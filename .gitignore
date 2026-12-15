@@ -1,0 +1,4 @@
+/target
+/.sunrise
+# Holds game art for local previews only
+/design/out
