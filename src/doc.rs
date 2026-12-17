@@ -3,7 +3,7 @@ use crate::features::{COUNT, FEATURES, Kind, LATER, MAX_OPTS, Place};
 use std::{fmt::Write, io, path::Path};
 
 /// Goes up when a version brings something worth a hint.
-pub const NEWS: u8 = 3;
+pub const NEWS: u8 = 4;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Doc {
@@ -90,7 +90,7 @@ impl Doc {
                         Kind::Pick(items) => (0..items.len() as i16).contains(&v),
                         Kind::Range { min, max, step, .. } => (min..=max).contains(&v) && (v - min) % step == 0,
                         Kind::Ink => (0..crate::paint::INKS.len() as i16).contains(&v),
-                        Kind::Key(_) | Kind::Presets | Kind::Spots | Kind::Death | Kind::Held => false,
+                        Kind::Key(_) | Kind::Presets | Kind::Spots | Kind::Death => false,
                     };
                     if ok {
                         doc.val[i][n] = v;

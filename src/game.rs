@@ -1,5 +1,5 @@
 //! Everything that reads the game or draws with it. When Sunrise's API changes, this file and `lib.rs` change with it.
-use crate::app::{Effect, Food, Gear, Snd, Supply, World, key_label, plain};
+use crate::app::{Effect, Food, Gear, ItemCharge, Keys, Snd, Supply, World, key_label, plain};
 use crate::dark::{DOWN, Marks, UP, dark};
 use crate::pack::Pack;
 use crate::paint::Canvas;
@@ -43,11 +43,21 @@ pub struct Reader {
     pack: Pack,
     ground: HashMap<BlockState, Ground>,
     names: HashMap<String, String>,
+    /// Click times on the game's clock in the last second: left and right.
+    clicks: [Vec<u64>; 2],
+    /// Where the player was last tick, for pace.
+    last_pos: Option<[f64; 3]>,
+    pace: f32,
+    /// Ticks since the last swing, and the main hand's attacks per second.
+    attack_ticks: f32,
+    attack_speed: f64,
+    attack_down: bool,
 }
 impl Reader {
-    /// Cheap reads, every frame.
-    pub fn frame(&mut self, host: &dyn ClientHost) -> bool {
-        let Some(me) = host.local_player().map(|p| p.entity()) else { return false };
+    /// Cheap reads, every frame. `partial` is the tick's fraction, for the attack bar.
+    pub fn frame(&mut self, host: &dyn ClientHost, partial: f32) -> bool {
+        let Some(player) = host.local_player() else { return false };
+        let me = player.entity();
         if let Some(at) = me.position(host) {
             self.world.pos = at.map(|v| v.floor() as i32);
         }
@@ -60,7 +70,43 @@ impl Reader {
         if let Some(stats) = host.client_session().client_frame_stats() {
             self.world.fps = stats.fps.round() as u32;
         }
+        let down = |name: &str| host.mapping_state(name).is_some_and(|(held, _)| held);
+        let keys = Keys {
+            forward: down("key.forward"), back: down("key.back"), left: down("key.left"), right: down("key.right"),
+            jump: down("key.jump"), sneak: down("key.sneak"), sprint: down("key.sprint"),
+            mouse: [down("key.attack"), down("key.use")],
+        };
+        if keys.mouse[0] && !self.world.keys.mouse[0] {
+            self.attack_ticks = 0.;
+        }
+        self.world.keys = keys;
+        let now = host.millis();
+        for c in &mut self.clicks {
+            c.retain(|t| now.saturating_sub(*t) < 1000);
+        }
+        let count = |c: &Vec<u64>| c.len().min(u16::MAX as usize) as u16;
+        self.world.cps = [count(&self.clicks[0]), count(&self.clicks[1])];
+        let delay = (20. / self.attack_speed.max(0.05)).max(1.) as f32;
+        self.world.attack = ((self.attack_ticks + partial) / delay).clamp(0., 1.);
+        self.world.item_use = host.local_item_use().map(|u| {
+            // Open-ended uses (bow, shield, trident: 72000 ticks) fill over a second, as a bow draws.
+            let duration = u.ticks_used.saturating_add(u.ticks_remaining);
+            let total = if duration > 1200 { 20 } else { duration.max(1) };
+            ItemCharge { used: u.ticks_used, total }
+        });
         true
+    }
+    /// A left click while playing swings: the attack bar starts again.
+    pub fn swing(&mut self) {
+        self.attack_ticks = 0.;
+    }
+    /// A click while playing, at the game's clock `now`, for clicks per second.
+    pub fn click(&mut self, button: i32, now: u64) {
+        let Some(v) = self.clicks.get_mut(button as usize) else { return };
+        v.push(now);
+        if v.len() > 128 {
+            v.remove(0);
+        }
     }
     /// The rest, every tick.
     pub fn tick(&mut self, host: &dyn ClientHost, want: Want) {
@@ -72,7 +118,39 @@ impl Reader {
         if self.world.dimension != host.dimension() {
             self.world.dimension = host.dimension().to_owned();
             self.pack.hush(40);
+            (self.last_pos, self.pace, self.attack_ticks) = (None, 0., 0.);
         }
+        // How fast the player is going along the ground.
+        let at = me.position(host);
+        if let Some(at) = at {
+            if let Some(last) = self.last_pos {
+                let d = (at[0] - last[0]).hypot(at[2] - last[2]);
+                if d < 8. {
+                    let now = (d / 0.05) as f32;
+                    self.pace += (now - self.pace) * 0.35;
+                } else {
+                    self.pace = 0.;
+                }
+            } else {
+                self.pace = 0.;
+            }
+            self.last_pos = Some(at);
+        }
+        self.world.pace = self.pace;
+        // Light where the player stands, and the attack charge.
+        self.world.light = at.and_then(|at| {
+            let feet = at.map(|v| v.floor() as i32);
+            let level = host.level(host.dimension())?;
+            Some([level.brightness(host, LightLayer::Block, feet)?, level.brightness(host, LightLayer::Sky, feet)?])
+        });
+        self.attack_speed = host.living(me).and_then(|l| l.attribute_value(host, "minecraft:attack_speed")).unwrap_or(4.);
+        let attack_down = host.mapping_state("key.attack").is_some_and(|(held, _)| held);
+        if attack_down && !self.attack_down {
+            self.attack_ticks = 0.;
+        } else {
+            self.attack_ticks = (self.attack_ticks + 1.).min(40.);
+        }
+        self.attack_down = attack_down;
         if let Some(level) = host.level(host.dimension()) {
             self.world.time = level.day_time(host).unwrap_or(self.world.time);
             self.world.biome = level.client_biome(host, self.world.pos).map(|id| self.name(host, "biome", &id));
@@ -266,6 +344,10 @@ impl Reader {
         self.items.clear();
         self.gained.clear();
         self.world.supplies.clear();
+        self.world.keys = Keys::default();
+        (self.world.cps, self.world.attack, self.world.pace, self.world.item_use, self.world.light) = ([0; 2], 0., 0., None, None);
+        self.clicks = Default::default();
+        (self.last_pos, self.pace, self.attack_ticks, self.attack_down) = (None, 0., 0., false);
         self.pack = Pack::default();
         self.pack.hush(40);
     }

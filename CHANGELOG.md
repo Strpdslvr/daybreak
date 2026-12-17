@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.5.0
+
+- **Fullbright:** now works on servers too, not only in your own worlds (client-side only).
+- **Keystrokes:** your movement keys and mouse clicks on screen, with optional clicks per second.
+- **Attack indicator:** a bar under your crosshair that fills as your swing comes back to full strength, and can hide when full.
+- **Pace:** how fast you are going in blocks per second or km/h.
+- **Light level:** block and sky light where you stand, and whether monsters can spawn there.
+- **Item use:** a bar under your crosshair while you eat, drink, draw a bow or use an item, with seconds left.
+- **Chat clock:** your world's time next to each chat message, with a 24-hour option.
+- **Chunk borders:** lines on the ground at every chunk edge around you (1-6 chunks).
+- **Clear fog:** see further through water, lava, powder snow and darkness (Light or Off).
+- **Steady FOV:** keep your field of view still when you sprint, fly or get a speed boost.
+- **Clean view:** hide your hand and the block outline you look at (separate toggles).
+- Features added after 0.2 start switched off if you already use Daybreak, so your screen stays as you made it.
+
+## 0.4.0
+
+- **Waypoints by coordinates:** in Waypoints, type a spot's X, Y and Z, or press **Paste** to fill them from the
+  clipboard (`-19444 -42 -10739`, `X: ... Y: ... Z: ...` and `/tp ...` lines all work). Ctrl+V pastes too, in the
+  coordinate fields and while renaming a waypoint. Enter adds the spot. The spot goes in the world you are in.
+
 ## 0.3.0
 
 - **Fullbright:** press **N** to see in the dark, as if every corner had a torch. It fades in and out, and has a

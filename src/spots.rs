@@ -120,6 +120,31 @@ pub fn server_id(address: &str) -> String {
     let address = address.trim().to_lowercase();
     format!("server {}", address.strip_suffix(":25565").unwrap_or(&address))
 }
+/// Whole numbers out of text such as `-19444 -42 -10739`, `X: -19444, Y: -42, Z: -10739` or `/tp -19444 64 -10739`.
+/// Fractions are rounded down, the way the game counts blocks.
+pub fn numbers(text: &str) -> Vec<i32> {
+    let chars: Vec<char> = text.chars().collect();
+    let (mut out, mut i) = (Vec::new(), 0);
+    while i < chars.len() {
+        let sign = matches!(chars[i], '-' | '+') && chars.get(i + 1).is_some_and(|d| d.is_ascii_digit() || *d == '.');
+        if chars[i].is_ascii_digit() || sign {
+            let start = i;
+            i += usize::from(sign);
+            while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '.') {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            if let Ok(v) = word.parse::<f64>()
+                && v.is_finite()
+            {
+                out.push(v.floor().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
 /// What is in the file, even when some of it is damaged. A file that is there but says nothing readable is kept
 /// aside, so saving never destroys it.
 pub fn read_any(path: &Path) -> String {
@@ -186,6 +211,17 @@ mod tests {
         assert_ne!(file(dir, "world a/b"), file(dir, "world a_b"));
         let name = file(dir, "world ../../../etc");
         assert_eq!(name.parent(), Some(dir));
+    }
+    #[test]
+    fn numbers_come_out_of_however_people_copy_coordinates() {
+        assert_eq!(numbers("-19444 -42 -10739"), [-19444, -42, -10739]);
+        assert_eq!(numbers("X: -19444, Y: -42, Z: -10739"), [-19444, -42, -10739]);
+        assert_eq!(numbers("(-19444, -42, -10739)"), [-19444, -42, -10739]);
+        assert_eq!(numbers("/tp Steve -19444 64 -10739 -90 20"), [-19444, 64, -10739, -90, 20]);
+        assert_eq!(numbers("XYZ: -19444.5 / -42.0 / -10739.9"), [-19445, -42, -10740]);
+        assert_eq!(numbers("  +7   8  "), [7, 8]);
+        assert_eq!(numbers("Home"), [] as [i32; 0]);
+        assert_eq!(numbers("- . -19444"), [-19444]);
     }
     #[test]
     fn a_damaged_file_keeps_what_can_be_read() {

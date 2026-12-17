@@ -35,6 +35,37 @@ pub struct World {
     pub free: u32,
     /// How far down the game's boss bars reach.
     pub bars: f32,
+    /// Movement keys and mouse buttons held, for Keystrokes.
+    pub keys: Keys,
+    /// Clicks in the last second: left and right.
+    pub cps: [u16; 2],
+    /// Attack charge, 0 to 1.
+    pub attack: f32,
+    /// Blocks per second over the ground.
+    pub pace: f32,
+    /// Block and sky light where the player stands.
+    pub light: Option<[i32; 2]>,
+    /// The item being used: ticks used and ticks in all.
+    pub item_use: Option<ItemCharge>,
+}
+/// What the player is holding down.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Keys {
+    pub forward: bool,
+    pub back: bool,
+    pub left: bool,
+    pub right: bool,
+    pub jump: bool,
+    pub sneak: bool,
+    pub sprint: bool,
+    /// Left and right mouse buttons.
+    pub mouse: [bool; 2],
+}
+/// How far along a held item's use is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ItemCharge {
+    pub used: i32,
+    pub total: i32,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Supply {
@@ -111,6 +142,9 @@ pub struct Cap {
     pub changed: bool,
 }
 
+/// Digits a coordinate field takes: -30000000 is the longest X or Z, -4096 the lowest Y.
+pub const XYZ_DIGITS: [usize; 3] = [8, 5, 8];
+pub const XYZ_MAX: [i32; 3] = [30_000_000, 4096, 30_000_000];
 const HEAD: f32 = 36.;
 const LIST: f32 = 144.;
 const INSET: f32 = 6.;
@@ -166,6 +200,13 @@ pub struct App {
     /// The waypoint pointed at in the list.
     spot_hover: Option<usize>,
     want_mark: bool,
+    want_add: bool,
+    /// Coordinates typed for a new waypoint: X, Y and Z as typed.
+    pub xyz: [String; 3],
+    /// Which coordinate field has the caret.
+    pub xyz_at: Option<usize>,
+    /// What was on the clipboard when the mouse was pressed, for the Paste button.
+    pub clip: Option<String>,
     /// Ticks since the player was last dead. For a moment after a respawn the game still says they stand where they fell.
     calm: u32,
     /// How much closer the view is, and how fast that changes.
@@ -187,7 +228,7 @@ impl App {
             doc, book: Book::default(), undo: Vec::new(), open: false, p: 0., welcome, card: false, wp: 0., preset: 1, sel: COORDS, sel_t: 9., dir: 1., query: String::new(),
             scroll: [0.; 2], bar: 0., reveal: None, drag: None, grab: [0.; 2], from: [0.; 2], before: doc, rects: [None; ELEMENTS], size: [[0.; 2]; ELEMENTS], push: [0.; ELEMENTS],
             guide: [None; 2], guide_at: [0.; 2], row_hover: None, el_hover: None, typed: 9., binding: None, keys: std::array::from_fn(|i| Cap { label: key_label(KEYS[i].default), changed: false }),
-            naming: None, kept: false, spot_hover: None, want_mark: false, calm: 0, zoom: [1., 0.], glow: 0., feed: Vec::new(), fresh: [false; COUNT], toast: None, jobs: Vec::new(), acts: Vec::new(), sounds: Vec::new(),
+            naming: None, kept: false, spot_hover: None, want_mark: false, want_add: false, xyz: Default::default(), xyz_at: None, clip: None, calm: 0, zoom: [1., 0.], glow: 0., feed: Vec::new(), fresh: [false; COUNT], toast: None, jobs: Vec::new(), acts: Vec::new(), sounds: Vec::new(),
         }
     }
     pub fn reduced(&self) -> bool {
@@ -241,7 +282,7 @@ impl App {
         if i != self.sel {
             self.dir = if i > self.sel { 1. } else { -1. };
             self.finish_naming();
-            (self.sel, self.sel_t, self.scroll[1], self.binding) = (i, 0., 0., None);
+            (self.sel, self.sel_t, self.scroll[1], self.binding, self.xyz_at) = (i, 0., 0., None, None);
         }
     }
     fn shown(&self, i: usize) -> bool {
@@ -255,7 +296,7 @@ impl App {
 
     // ---- What the game tells us ------------------------------------------
     pub fn opened(&mut self) {
-        (self.query, self.binding, self.naming, self.drag, self.typed) = (String::new(), None, None, None, 9.);
+        (self.query, self.binding, self.naming, self.xyz_at, self.drag, self.typed) = (String::new(), None, None, None, None, 9.);
         // They found it, so the hint can go.
         if let Some((_, age)) = &mut self.toast {
             *age = age.max(3.6);
@@ -273,13 +314,19 @@ impl App {
             self.play(Snd::Close);
         }
         self.finish_naming();
-        (self.open, self.drag, self.binding, self.guide) = (false, None, None, [None; 2]);
+        (self.open, self.drag, self.binding, self.xyz_at, self.guide) = (false, None, None, None, [None; 2]);
         self.acts.push(Act::Save);
     }
     pub fn typed(&mut self, c: char) {
         if let Some((_, name)) = &mut self.naming {
             if !c.is_control() && name.chars().count() < MAX_NAME {
                 name.push(c);
+                self.typed = 0.;
+            }
+        } else if let Some(k) = self.xyz_at {
+            let field = &mut self.xyz[k];
+            if c.is_ascii_digit() && field.trim_start_matches('-').len() < XYZ_DIGITS[k] || c == '-' && field.is_empty() {
+                field.push(c);
                 self.typed = 0.;
             }
         } else if self.open && self.binding.is_none() && !c.is_control() && (c != ' ' || !self.query.is_empty()) && self.query.chars().count() < 24 {
@@ -310,6 +357,24 @@ impl App {
                 "backspace" => _ = text.pop(),
                 // The letters arrive as typing; nothing else may move the list or close the menu.
                 _ => return false,
+            }
+            self.typed = 0.;
+            return true;
+        }
+        if let Some(k) = self.xyz_at {
+            match name {
+                "escape" => self.xyz_at = None,
+                "enter" | "keypad.enter" if !repeat => {
+                    if self.xyz_value().is_some() {
+                        self.want_add = true;
+                    } else {
+                        self.play(Snd::Off);
+                    }
+                }
+                "tab" if !repeat => self.xyz_at = Some((k + 1) % 3),
+                "backspace" if ctrl => self.xyz[k].clear(),
+                "backspace" => _ = self.xyz[k].pop(),
+                _ => {}
             }
             self.typed = 0.;
             return true;
@@ -368,6 +433,48 @@ impl App {
             self.play(Snd::On);
         }
     }
+    /// The typed coordinates, when all three are whole numbers a world can hold.
+    pub fn xyz_value(&self) -> Option<[i32; 3]> {
+        let one = |k: usize| self.xyz[k].parse::<i32>().ok().filter(|v| v.abs() <= XYZ_MAX[k]);
+        Some([one(0)?, one(1)?, one(2)?])
+    }
+    /// Whether a field holds something that cannot be a coordinate.
+    pub fn xyz_bad(&self, k: usize) -> bool {
+        let text = &self.xyz[k];
+        !text.is_empty() && !text.parse::<i32>().is_ok_and(|v| v.abs() <= XYZ_MAX[k])
+    }
+    /// Puts clipboard text where it can go: into the name being typed, or into the coordinate fields on the
+    /// waypoints page. Numbers fill X, Y and Z in turn. Returns whether anything was taken.
+    pub fn paste(&mut self, text: Option<&str>) -> bool {
+        let Some(text) = text else { return false };
+        if let Some((_, name)) = &mut self.naming {
+            let mut added = false;
+            for c in text.chars().filter(|c| !c.is_control()) {
+                if name.chars().count() >= MAX_NAME {
+                    break;
+                }
+                name.push(c);
+                added = true;
+            }
+            if added {
+                self.typed = 0.;
+            }
+            return added;
+        }
+        if !self.open || self.sel != SPOTS {
+            return false;
+        }
+        let nums = crate::spots::numbers(text);
+        if nums.is_empty() {
+            return false;
+        }
+        for (field, n) in self.xyz.iter_mut().zip(&nums) {
+            *field = n.to_string();
+        }
+        self.xyz_at = Some(nums.len().min(3) - 1);
+        self.typed = 0.;
+        true
+    }
     fn finish_naming(&mut self) {
         if let Some((id, name)) = self.naming.take() {
             let name = tidy(&name);
@@ -387,7 +494,7 @@ impl App {
         if self.doc.seen < NEWS && !self.welcome {
             self.doc.seen = NEWS;
             LATER.into_iter().for_each(|i| self.fresh[i] = true);
-            self.toast = Some((format!("New: fullbright, compass and more. Press {}", self.keys[MENU_KEY].label), -2.));
+            self.toast = Some((format!("New: keystrokes, clear fog and more. Press {}", self.keys[MENU_KEY].label), -2.));
             self.acts.push(Act::Save);
         }
     }
@@ -416,6 +523,28 @@ impl App {
     fn death<'a>(&self, world: &'a World) -> Option<&'a At> {
         world.death.as_ref().filter(|d| !world.dead && self.book.settled.as_ref() != Some(*d))
     }
+    /// Adds a waypoint where the typed coordinates say, in the world the player is in.
+    pub fn add_at(&mut self, world: &World) {
+        let Some(pos) = self.xyz_value() else { return };
+        let at = At { pos, dimension: world.dimension.clone() };
+        if let Some(spot) = self.book.near(&at) {
+            self.toast = Some((format!("Already marked: {}", spot.name), 0.));
+            self.play(Snd::Off);
+            return;
+        }
+        self.change_book(|b| _ = b.add(at.clone(), None, INKS.len()));
+        let Some(spot) = self.book.near(&at) else {
+            self.toast = Some(("There is no room for more waypoints".into(), 0.));
+            self.play(Snd::Off);
+            return;
+        };
+        self.toast = Some((format!("Marked {}", spot.name), 0.));
+        // Adding a spot says they want to see it.
+        self.doc.on[SPOTS] = true;
+        (self.xyz, self.xyz_at) = (Default::default(), None);
+        self.play(Snd::Drop);
+        self.acts.push(Act::Save);
+    }
     /// Every tick: reaching the last death settles it.
     pub fn tick(&mut self, world: &World) {
         if world.dead {
@@ -434,13 +563,8 @@ impl App {
         }
     }
     /// The key of a feature that is switched on and off while playing.
-    pub fn press(&mut self, i: usize, own: bool) {
+    pub fn press(&mut self, i: usize) {
         let name = FEATURES[i].name;
-        if i == BRIGHT && !own {
-            self.toast = Some((format!("{name} only works in your own worlds"), 0.));
-            self.play(Snd::Off);
-            return;
-        }
         self.flip(i);
         self.toast = Some((format!("{name} {}", if self.doc.on[i] { "on" } else { "off" }), 1.8));
         self.acts.push(Act::Save);
@@ -460,8 +584,8 @@ impl App {
         }
     }
     /// Every frame: fullbright comes up and goes down instead of jumping. Returns how strong it is now, 0 to 1.
-    pub fn glow(&mut self, dt: f32, own: bool) -> f32 {
-        let to = if own && self.showing(BRIGHT) { f32::from(self.doc.get(BRIGHT, "by")) / 100. } else { 0. };
+    pub fn glow(&mut self, dt: f32) -> f32 {
+        let to = if self.showing(BRIGHT) { f32::from(self.doc.get(BRIGHT, "by")) / 100. } else { 0. };
         let most = if self.reduced() { 1. } else { dt.clamp(0., 0.05) / 0.4 };
         self.glow += (to - self.glow).clamp(-most, most);
         self.glow
@@ -545,6 +669,9 @@ impl App {
         p.fill(0., 0., w, h, INK, 0.22 * out_cubic(self.p.max(self.wp)));
         if std::mem::take(&mut self.want_mark) {
             self.mark(world);
+        }
+        if std::mem::take(&mut self.want_add) {
+            self.add_at(world);
         }
         let click = p.ptr.clicked();
         self.kept = false;
@@ -991,7 +1118,7 @@ mod tests {
         r.app.doc = Doc::read("moved=1\n");
         r.app.enter(Book::default());
         r.run(1000, AWAY);
-        assert!(r.shows("New: fullbright, compass and more. Press Right Shift"));
+        assert!(r.shows("New: keystrokes, clear fog and more. Press Right Shift"));
         assert_eq!(Doc::read(&r.app.doc.write()).seen, NEWS);
     }
     #[test]
@@ -1079,31 +1206,140 @@ mod tests {
         }
     }
     #[test]
-    fn fullbright_comes_up_smoothly_and_only_at_home() {
+    fn fullbright_comes_up_smoothly_even_on_servers() {
         let mut app = App::new(Doc::default(), false);
-        assert_eq!(app.glow(0.016, true), 0.);
-        app.press(BRIGHT, true);
-        let first = app.glow(0.016, true);
+        assert_eq!(app.glow(0.016), 0.);
+        app.press(BRIGHT);
+        let first = app.glow(0.016);
         assert!(first > 0. && first < 0.1);
-        (0..40).for_each(|_| _ = app.glow(0.016, true));
-        assert_eq!(app.glow(0.016, true), 1.);
-        (0..40).for_each(|_| _ = app.glow(0.016, false));
-        assert_eq!(app.glow(0.016, false), 0., "on somebody else's server it goes out");
-        app.press(BRIGHT, false);
-        assert!(app.doc.on[BRIGHT], "and the key changes nothing there");
-        assert_eq!(app.toast.as_ref().unwrap().0, "Fullbright only works in your own worlds");
+        (0..40).for_each(|_| _ = app.glow(0.016));
+        assert_eq!(app.glow(0.016), 1.);
+        assert_eq!(app.toast.as_ref().unwrap().0, "Fullbright on");
+        app.press(BRIGHT);
+        (0..40).for_each(|_| _ = app.glow(0.016));
+        assert_eq!(app.glow(0.016), 0.);
+        assert_eq!(app.toast.as_ref().unwrap().0, "Fullbright off");
     }
     #[test]
-    fn the_menu_says_why_fullbright_does_nothing() {
+    fn a_waypoint_can_be_typed_in_and_added() {
         let mut r = Rig::new(false);
         r.app.opened();
-        r.app.pick(BRIGHT);
+        r.app.pick(SPOTS);
         r.run(800, FAR);
-        let told = |r: &Rig| r.paper.texts.iter().any(|t| t.0.starts_with("Only in your own worlds"));
-        assert!(told(&r));
-        r.world.own = true;
+        let [x, y] = r.find("X");
+        r.click([x + 2., y + 3.]);
+        assert_eq!(r.app.xyz_at, Some(0));
+        "-1-2a9000000".chars().for_each(|c| r.app.typed(c));
+        assert_eq!(r.app.xyz[0], "-12900000", "only digits, and a minus only first");
+        assert!(r.app.key("key.keyboard.backspace", false, false, ""));
+        assert_eq!(r.app.xyz[0], "-1290000");
+        for _ in 0..10 {
+            r.app.key("key.keyboard.backspace", false, false, "");
+        }
+        assert!(r.app.key("key.keyboard.tab", false, false, ""));
+        assert_eq!(r.app.xyz_at, Some(1));
+        "-194445".chars().for_each(|c| r.app.typed(c));
+        assert_eq!(r.app.xyz[1], "-19444", "a Y has five digits at most");
+        assert!(r.app.xyz_bad(1), "and -19444 is below any world");
+        for _ in 0..5 {
+            r.app.key("key.keyboard.backspace", false, false, "");
+        }
+        "-42".chars().for_each(|c| r.app.typed(c));
+        r.app.key("key.keyboard.tab", false, false, "");
+        assert_eq!(r.app.xyz_at, Some(2));
+        r.app.key("key.keyboard.tab", false, false, "");
+        assert_eq!(r.app.xyz_at, Some(0), "tab goes round");
+        assert!(r.app.key("key.keyboard.escape", false, false, ""));
+        assert_eq!(r.app.xyz_at, None);
+        assert_eq!(r.app.xyz, ["", "-42", ""]);
+        // Fill all three properly, then add.
+        assert!(r.app.paste(Some("-19444 -42 -10739")));
+        r.run(400, FAR);
+        let [ax, ay] = r.find("Add waypoint");
+        r.click([ax + 4., ay + 4.]);
+        assert_eq!(r.app.book.spots.len(), 1);
+        let spot = r.app.book.spots[0].clone();
+        assert_eq!((spot.at.pos, spot.name.as_str(), spot.at.dimension.as_str()), ([-19444, -42, -10739], "Spot", "minecraft:overworld"));
+        assert_eq!((r.app.xyz[0].as_str(), r.app.xyz_at), ("", None));
+        assert!(r.app.doc.on[SPOTS] && r.app.acts.contains(&Act::Save));
+        r.app.undo();
+        assert!(r.app.book.spots.is_empty());
+    }
+    #[test]
+    fn the_paste_button_fills_the_fields_and_enter_adds_them() {
+        let mut r = Rig::new(false);
+        r.app.opened();
+        r.app.pick(SPOTS);
+        r.run(800, FAR);
+        r.app.clip = Some("X: -19444, Y: -42, Z: -10739".into());
+        r.run(16, FAR);
+        let [x, y] = r.find("Paste");
+        r.click([x + 4., y + 3.]);
+        assert_eq!(r.app.xyz, ["-19444", "-42", "-10739"]);
+        assert_eq!(r.app.xyz_at, Some(2));
+        r.world.dimension = "minecraft:the_nether".into();
+        assert!(r.app.key("key.keyboard.enter", false, false, ""));
+        r.run(16, FAR);
+        let spot = r.app.book.spots.last().unwrap().clone();
+        assert_eq!((spot.at.pos, spot.at.dimension.as_str()), ([-19444, -42, -10739], "minecraft:the_nether"));
+        assert!(r.shows("Marked Spot"));
+        // Junk on the clipboard leaves the fields alone.
+        r.app.clip = Some("nothing here".into());
+        r.run(16, FAR);
+        let [x, y] = r.find("Paste");
+        r.click([x + 4., y + 3.]);
+        assert!(r.app.xyz.iter().all(String::is_empty));
+        // Two numbers fill X and Y, which is not enough to add.
+        assert!(r.app.paste(Some("120 -60")));
+        assert_eq!(r.app.xyz, ["120", "-60", ""]);
+        assert!(r.app.key("key.keyboard.enter", false, false, ""));
+        r.run(300, FAR);
+        assert_eq!(r.app.book.spots.len(), 1);
+        assert!(!r.shows("Add waypoint"));
+    }
+    #[test]
+    fn coordinates_out_of_reach_cannot_be_added() {
+        let mut r = Rig::new(false);
+        r.app.opened();
+        r.app.pick(SPOTS);
+        r.run(800, FAR);
+        r.app.paste(Some("30000001 -4097 1"));
+        assert!(r.app.xyz_bad(0) && r.app.xyz_bad(1) && !r.app.xyz_bad(2));
+        assert_eq!(r.app.xyz_value(), None);
+        assert!(r.app.key("key.keyboard.enter", false, false, ""));
+        r.run(300, FAR);
+        assert!(r.app.book.spots.is_empty() && !r.shows("Add waypoint"));
+        assert!(r.app.paste(Some("30000000 -4096 1")));
+        r.run(300, FAR);
+        assert!(r.shows("Add waypoint"));
+    }
+    #[test]
+    fn adding_where_one_already_is_says_so_and_keeps_the_numbers() {
+        let mut r = Rig::new(false);
+        r.app.mark(&r.world.clone());
+        r.app.opened();
+        r.app.pick(SPOTS);
+        r.run(800, FAR);
+        assert!(r.app.paste(Some("-1799 71 799")));
+        assert!(r.app.key("key.keyboard.enter", false, false, ""));
         r.run(100, FAR);
-        assert!(!told(&r));
+        assert_eq!(r.app.book.spots.len(), 1);
+        assert!(r.shows("Already marked: Cherry Grove"));
+        assert_eq!(r.app.xyz[0], "-1799", "left in the field to fix");
+    }
+    #[test]
+    fn clipboard_text_can_be_pasted_into_a_name() {
+        let mut r = with_spot();
+        r.app.opened();
+        r.app.pick(SPOTS);
+        r.run(800, FAR);
+        let at = r.find("Cherry Grove");
+        r.click([at[0] + 4., at[1] + 3.]);
+        assert!(r.app.paste(Some(" near spawn")));
+        assert_eq!(r.app.naming.as_ref().unwrap().1, "Cherry Grove near spawn");
+        assert!(r.app.paste(Some(" and a very long tail that will not fit")));
+        assert_eq!(r.app.naming.as_ref().unwrap().1.chars().count(), MAX_NAME);
+        assert!(!r.app.paste(None));
     }
     #[test]
     fn keys_have_readable_names() {

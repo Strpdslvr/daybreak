@@ -1,9 +1,14 @@
 //! Daybreak: a survival client mod for Sunrise. This file connects the game's hooks to the menu.
 mod app;
+mod borders;
+mod chat;
+mod clock;
 mod dark;
 mod doc;
 mod features;
+mod fx;
 mod game;
+mod hud;
 mod motion;
 mod pack;
 mod paint;
@@ -13,7 +18,7 @@ mod spots;
 use app::{Act, App};
 use dark::Marks;
 use doc::Doc;
-use features::{BRIGHT, BRIGHT_KEY, EFFECTS, FIRE, KEYS, LIGHT, LIGHT_KEY, MARK_KEY, MENU_KEY, PICKS, SUPPLIES, ZOOM, ZOOM_KEY};
+use features::{BORDERS, BRIGHT, BRIGHT_KEY, EFFECTS, FIRE, KEYS, LIGHT, LIGHT_KEY, MARK_KEY, MENU_KEY, PICKS, SUPPLIES, ZOOM, ZOOM_KEY};
 use game::{Reader, Screen, Want};
 use mod_api::*;
 use motion::Motion;
@@ -50,8 +55,12 @@ struct Day {
     key: String,
     /// Our screen was open last frame.
     open: bool,
+    /// What the clipboard held when the mouse was pressed over our screen.
+    clip: Option<String>,
     /// Frames since the world became playable; the first-run card waits for the view to settle.
     settled: u32,
+    /// The frame's fraction of a tick, for the attack and item use bars.
+    partial: f32,
 }
 thread_local! {
     // The client's hooks all run on its render thread.
@@ -75,7 +84,7 @@ impl Day {
         let doc = saved.as_deref().map(Doc::read).unwrap_or_default();
         let mut day = Self {
             app: App::new(doc, saved.is_none()), motion: Motion::default(), mouse: Pointer::default(), reader: Reader::default(), marks: Marks::default(),
-            last: None, file, book: None, world: String::new(), key: String::new(), open: false, settled: 0,
+            last: None, file, book: None, world: String::new(), key: String::new(), open: false, clip: None, settled: 0, partial: 0.,
         };
         day.read_keys(host);
         day
@@ -114,7 +123,7 @@ impl Day {
         }
     }
     fn draw(&mut self, host: &dyn ClientHost, draw: &mut dyn DrawContext, mouse: [f32; 2]) {
-        if !self.reader.frame(host) {
+        if !self.reader.frame(host, self.partial) {
             return;
         }
         self.reader.world.bars = BARS.take();
@@ -124,6 +133,7 @@ impl Day {
         self.mouse.begin(mouse);
         let size = draw.size();
         let px = host.gui_scale().unwrap_or(2).max(1) as f32;
+        self.app.clip = self.clip.clone();
         let mut screen = Screen { host, draw, stacks: &self.reader.stacks, items: &self.reader.items };
         self.app.frame(&mut Painter::new(&mut screen, &mut self.motion, &mut self.mouse, px, size), &self.reader.world);
         self.mouse.end();
@@ -205,11 +215,12 @@ impl Hooks for Daybreak {
         }
         let Some((want, acts)) = with(|d| {
             let dt = e.elapsed.as_secs_f32();
+            d.partial = e.world_partial_tick;
             d.app.look(dt, zoom && playing);
             for (i, _) in switches.into_iter().filter(|s| s.1 && playing) {
-                d.app.press(i, d.reader.world.own);
+                d.app.press(i);
             }
-            GLOW.store(d.app.glow(dt, d.reader.world.own).to_bits(), Ordering::Relaxed);
+            GLOW.store(d.app.glow(dt).to_bits(), Ordering::Relaxed);
             d.marks.step(dt, d.reader.world.pos, d.app.showing(LIGHT), d.app.reduced());
             if mark && playing {
                 d.find_book(host);
@@ -220,6 +231,9 @@ impl Hooks for Daybreak {
             if d.open && !open {
                 d.mouse.drop_all();
                 d.app.closed();
+            }
+            if !open {
+                d.clip = None;
             }
             d.open = open;
             d.settled = if playing { d.settled.saturating_add(1) } else { 0 };
@@ -269,20 +283,67 @@ impl Hooks for Daybreak {
     }
 
     fn submit_custom_geometry(&self, _: &dyn ClientHost, e: &mut SubmitCustomGeometryEvent<'_>) {
-        let quads = with(|d| {
-            if d.marks.is_empty() {
-                return Vec::new();
-            }
+        let Some((quads, lines)) = with(|d| {
             let night = d.app.doc.is(LIGHT, "night");
             let quad = |p: dark::Patch| WorldQuad::new(p.corners, ((p.alpha * 255.) as u32) << 24 | p.color, WorldDepth::Tested);
-            d.marks.patches(e.view.camera, night).into_iter().map(quad).collect()
-        });
-        if let Some(quads) = quads.filter(|q| !q.is_empty()) {
+            let quads: Vec<WorldQuad> = if d.marks.is_empty() {
+                Vec::new()
+            } else {
+                d.marks.patches(e.view.camera, night).into_iter().map(quad).collect()
+            };
+            let lines = if d.app.doc.on[BORDERS] {
+                borders::lines(d.reader.world.pos, i32::from(d.app.doc.get(BORDERS, "far")))
+            } else {
+                Vec::new()
+            };
+            (quads, lines)
+        }) else {
+            return;
+        };
+        if !quads.is_empty() {
             // Other mods share this space; when it is full the marks wait for the next frame.
             let room = e.draw.usage();
             let room = room.quad_capacity.saturating_sub(room.quads) as usize;
             let _ = e.draw.quads(&quads[..quads.len().min(room)]);
         }
+        if !lines.is_empty() {
+            let room = e.draw.usage();
+            let room = room.line_capacity.saturating_sub(room.lines) as usize;
+            let _ = e.draw.lines(&lines[..lines.len().min(room)]);
+        }
+    }
+    fn mouse_button_pre(&self, host: &mut dyn ClientHost, e: &mut MouseButtonPreEvent) -> Flow {
+        if e.pressed && host.playing() {
+            let now = host.millis();
+            if e.button == 0 {
+                with(|d| {
+                    d.reader.swing();
+                    d.reader.click(e.button, now);
+                });
+            } else if e.button == 1 {
+                with(|d| d.reader.click(e.button, now));
+            }
+        }
+        Flow::Continue
+    }
+    fn render_fog(&self, host: &dyn ClientHost, e: &mut RenderFogEvent<'_>) {
+        with(|d| fx::fog(host, &d.app.doc, e));
+    }
+    fn compute_fov_modifier(&self, _host: &dyn ClientHost, e: &mut ComputeFovModifierEvent<'_>) {
+        with(|d| fx::fov(&d.app.doc, e));
+    }
+    fn render_hand(&self, _host: &dyn ClientHost, _e: &mut RenderHandEvent<'_, '_>) -> Flow {
+        if with(|d| fx::hide_hand(&d.app.doc)) == Some(true) { Flow::Cancel } else { Flow::Continue }
+    }
+    fn block_highlight(&self, _host: &dyn ClientHost, _e: &mut BlockHighlightEvent) -> Flow {
+        if with(|d| fx::hide_outline(&d.app.doc)) == Some(true) { Flow::Cancel } else { Flow::Continue }
+    }
+    fn client_chat_received(&self, host: &mut dyn ClientHost, e: &mut ClientChatReceivedEvent<'_>) -> Flow {
+        if !e.overlay {
+            let now = host.clock().map(|c| c.day_time);
+            with(|d| chat::stamp(&d.app.doc, now.unwrap_or(d.reader.world.time), e.message));
+        }
+        Flow::Continue
     }
     fn extract_block_screen_effect(&self, _: &dyn ClientHost, e: &mut ExtractBlockScreenEffectEvent) -> Flow {
         if e.effect == BlockScreenEffect::Fire && with(|d| d.app.doc.on[FIRE]) == Some(true) {
@@ -336,7 +397,11 @@ impl Hooks for Daybreak {
             return Flow::Continue;
         }
         with(|d| match e.button {
-            0 => d.mouse.press(e.screen.mouse),
+            0 => {
+                // Read now: the clipboard is only there while a key or mouse event is handled.
+                d.clip = host.clipboard_text();
+                d.mouse.press(e.screen.mouse);
+            }
             // While a key is asked for, the other mouse buttons count as keys.
             1 => d.app.bind("key.mouse.right"),
             2 => d.app.bind("key.mouse.middle"),
@@ -367,6 +432,9 @@ impl Hooks for Daybreak {
         // Control, or Command on a Mac.
         let ctrl = e.modifiers & (2 | 8) != 0;
         let took = with(|d| {
+            if ctrl && e.key == "key.keyboard.v" && !e.repeat && let Some(clip) = host.clipboard_text() && d.app.paste(Some(&clip)) {
+                return true;
+            }
             let key = d.key.clone();
             d.app.key(e.key, ctrl, e.repeat, &key)
         });

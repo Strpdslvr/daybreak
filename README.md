@@ -1,7 +1,8 @@
 # Daybreak
 
 A survival client mod for [Sunrise](https://playsunrise.net), the Rust rewrite of Minecraft: Java Edition 26.3.
-It puts what you need on screen and keeps the rest out of the way.
+It puts what you need on screen, from coordinates and waypoints to keystrokes, chunk borders and clear fog, and
+keeps the rest out of the way.
 
 ![The Daybreak menu over a world at dawn](page/menu.jpg)
 
@@ -20,12 +21,22 @@ fullbright and **H** safe light. You can change all of them.
 | Effects | Potion effects and their time left |
 | Pickups | What you just picked up, added together |
 | Hidden hunger | Saturation above your food, and what the food in your hand would add |
-| Waypoints | Spots you marked, with their name and distance when you look at them |
+| Waypoints | Spots you marked, or added by their coordinates, with their name and distance when you look at them |
 | Last death | Where you died, until you get back there |
 | Safe light | Marks on the ground where monsters can appear: red is always, blue is only at night |
 | Zoom | Hold a key to look closer, scroll to change how much |
-| Fullbright | See in the dark in your own worlds, as if every corner had a torch |
+| Fullbright | See in the dark in your own worlds and on servers (client-side only), as if every corner had a torch |
 | Low fire | Flames cover less of your view when you burn, or none at all |
+| Keystrokes | Your movement keys and mouse clicks on screen, with optional clicks per second |
+| Attack indicator | A bar under your crosshair that fills as your swing comes back to full strength, and can hide when full |
+| Pace | How fast you are going in blocks per second or km/h |
+| Light level | Block and sky light where you stand, and whether monsters can spawn there |
+| Item use | A bar under your crosshair while you eat, drink, draw a bow or use an item, with seconds left |
+| Chat clock | Your world's time next to each chat message, with a 24-hour option |
+| Chunk borders | Lines on the ground at every chunk edge around you (1-6 chunks) |
+| Clear fog | See further through water, lava, powder snow and darkness (Light or Off) |
+| Steady FOV | Keep your field of view still when you sprint, fly or get a speed boost |
+| Clean view | Hide your hand and the block outline you look at (separate toggles) |
 
 Waypoints are kept per world, and per server address. Worlds you join with a friend's invite code share one list, because
 the game does not tell mods which one you are in.
@@ -60,7 +71,7 @@ scripts/dev.sh run --world Test   # a separate game folder under target/
 | `src/app.rs`, `src/app/view.rs` | The menu: what it does, and how it draws |
 | `src/paint.rs`, `src/motion.rs`, `src/sky.rs` | Drawing, mouse, springs, the header's sky |
 | `src/doc.rs`, `src/spots.rs` | Saved settings, and the waypoints of each world |
-| `src/game.rs`, `src/lib.rs` | The only files that touch Sunrise's API |
+| `src/game.rs`, `src/lib.rs` | The game's hooks, and what is read from it (the small `fx`, `chat` and `borders` modules only use its types) |
 
 `design/` is the interactive mockup the menu was designed in.
 

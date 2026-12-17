@@ -26,11 +26,7 @@ struct Look {
     plain: bool,
 }
 
-pub(super) fn clock(time: i64, h24: bool) -> String {
-    let minutes = (time + 6000).rem_euclid(24000) * 60 / 1000;
-    let (h, m) = (minutes / 60, minutes % 60);
-    if h24 { format!("{h}:{m:02}") } else { format!("{}:{m:02} {}", (h + 11) % 12 + 1, if h < 12 { "am" } else { "pm" }) }
-}
+pub(super) use crate::clock::clock;
 pub(super) fn left(ticks: i32) -> String {
     let s = ticks.saturating_add(19) / 20;
     match ticks {
@@ -401,17 +397,6 @@ impl App {
                         self.death_rows(p, &mut rows, world, w);
                         continue;
                     }
-                    Kind::Held => {
-                        if !world.own {
-                            rows.start(p);
-                            let lines = p.wrap("Only in your own worlds. Sunrise keeps other people's servers as dark as they are.", w - 24.);
-                            for (n, line) in lines.iter().enumerate() {
-                                p.text(line, 12., n as f32 * 10., SNOW, 0.85);
-                            }
-                            rows.end(p, lines.len() as f32 * 10. + 8.);
-                        }
-                        continue;
-                    }
                     _ => {}
                 }
                 rows.start(p);
@@ -490,7 +475,7 @@ impl App {
                 p.text(&value, right - p.width(&value), 4., if held { AMBER } else { SNOW }, 1.);
                 self.slider(p, rid, right - room, sw, [min, max, step], f, n);
             }
-            Kind::Presets | Kind::Spots | Kind::Death | Kind::Held => {}
+            Kind::Presets | Kind::Spots | Kind::Death => {}
         }
         p.pop();
         if under { 32. } else { 19. }
@@ -634,6 +619,83 @@ impl App {
             self.want_mark = true;
         }
         rows.end(p, 26.);
+        self.at_rows(p, rows, w);
+    }
+    /// One coordinate box. Clicking it puts the caret there.
+    fn xyz_field(&mut self, p: &mut Painter, k: usize, x: f32, w: f32, hint: bool) {
+        let fid = nth(id("coords"), k);
+        let z = p.zone(fid, x, 0., w, 16.);
+        let focus = self.xyz_at == Some(k);
+        let h = p.m.ease(part(fid, "h"), f32::from(u8::from(z.hover || focus)), 24.);
+        let bad = self.xyz_bad(k);
+        p.plate(x, 0., w, 16., INK, 1.);
+        let edge = if bad { EMBER } else { mix(LINE, AMBER, f32::from(u8::from(focus)) * h) };
+        p.outline(x, 0., w, 16., edge, if focus { 1. } else { 0.55 + 0.45 * h });
+        let text = self.xyz[k].clone();
+        p.clip(x + 2., -2., w - 4., 20., |p| {
+            if text.is_empty() {
+                if hint {
+                    p.text(["X", "Y", "Z"][k], x + 4., 4., ASH, 0.55);
+                }
+            } else {
+                p.text(&text, x + 4., 4., if bad { EMBER } else { SNOW }, 1.);
+            }
+            if focus {
+                let blink = if p.m.now * 1.8 % 2. < 1.2 || self.typed < 0.4 { 1. } else { 0. };
+                p.fill(x + 5. + p.width(&text), 3., 1., 10., AMBER, blink);
+            }
+        });
+        if z.hit {
+            self.xyz_at = Some(k);
+            self.typed = 0.;
+            self.play(Snd::Click);
+        }
+    }
+    fn paste_button(&mut self, p: &mut Painter, x: f32, w: f32) {
+        let pid = id("paste");
+        let z = p.zone(pid, x, 0., w, 16.);
+        let h = p.m.ease(part(pid, "h"), f32::from(u8::from(z.hover)), 24.);
+        p.plate(x, 1., w, 15., mix(DUSK, LINE, h), 1.);
+        p.text("Paste", x + (w - p.width("Paste")) / 2., 4. + f32::from(u8::from(z.held)), mix(ASH, SNOW, h), 1.);
+        if z.hit {
+            let clip = self.clip.clone();
+            if self.paste(clip.as_deref()) { self.play(Snd::Click); } else { self.play(Snd::Off); }
+        }
+    }
+    /// A new waypoint where the numbers say: three boxes, Paste, and Add waypoint.
+    fn at_rows(&mut self, p: &mut Painter, rows: &mut Rows, w: f32) {
+        let inner = w - 24.;
+        let widths = [p.width("000000000") + 8., p.width("000000") + 8., p.width("000000000") + 8.];
+        let paste_w = p.width("Paste") + 10.;
+        let wide = widths.iter().sum::<f32>() + 4. + paste_w <= inner;
+        if wide {
+            rows.start(p);
+            let mut x = 12.;
+            for (k, width) in widths.into_iter().enumerate() {
+                self.xyz_field(p, k, x, width, true);
+                x += width + 2.;
+            }
+            self.paste_button(p, x + 2., paste_w);
+            rows.end(p, 18.);
+            rows.start(p);
+            if self.button(p, id("addat"), 12., 4., "Add waypoint", self.xyz_value().is_some(), Look { fill: true, ..Look::default() }).1 {
+                self.want_add = true;
+            }
+            rows.end(p, 26.);
+        } else {
+            for k in 0..3 {
+                rows.start(p);
+                p.text(["X", "Y", "Z"][k], 12., 4., ASH, 1.);
+                self.xyz_field(p, k, 22., inner - 10., false);
+                rows.end(p, 18.);
+            }
+            rows.start(p);
+            self.paste_button(p, 12., paste_w);
+            if self.button(p, id("addat"), 16. + paste_w, 4., "Add waypoint", self.xyz_value().is_some(), Look { fill: true, ..Look::default() }).1 {
+                self.want_add = true;
+            }
+            rows.end(p, 26.);
+        }
     }
     fn death_rows(&mut self, p: &mut Painter, rows: &mut Rows, world: &World, w: f32) {
         rows.start(p);
@@ -1008,6 +1070,7 @@ impl App {
                 }
                 [w, rows.len() as f32 * 17. - 1.]
             }
+            KEYSTROKES | ATTACK | PACE | LIGHT_LEVEL | USE => crate::hud::content(i, p, world, d, c, dry),
             _ => {
                 let sample = [Effect { name: "Speed II".into(), icon: Some("mob_effect/speed".into()), ticks: 1880 }, Effect { name: "Fire Resistance".into(), icon: Some("mob_effect/fire_resistance".into()), ticks: 4200 }];
                 let rows = if world.effects.is_empty() { &sample[..] } else { &world.effects[..] };
@@ -1065,10 +1128,14 @@ impl App {
             EFFECTS => !world.effects.is_empty(),
             SUPPLIES => !world.supplies.is_empty() || d.is(SUPPLIES, "free"),
             PICKS => self.feed.iter().any(|f| f.age < f32::from(d.get(PICKS, "stay"))),
+            ATTACK => world.attack < 0.999 || !d.is(ATTACK, "hide"),
+            USE => world.item_use.is_some(),
+            LIGHT_LEVEL => world.light.is_some(),
             _ => true,
         };
         // Folding away with nothing left to say: the plate stays as it was, without its sample.
-        let blank = !says && !arranging && (i != PICKS || self.feed.is_empty());
+        let hovered = self.open && self.row_hover == Some(i);
+        let blank = !says && !arranging && (i != PICKS || self.feed.is_empty()) && !hovered;
         let on = self.shown(i) && (says || arranging);
         let v = p.m.spring_from(part(eid, "v"), f32::from(u8::from(on)), 4.6, 0.78, 0.);
         let ghost = p.m.ease(part(eid, "ghost"), f32::from(u8::from(!on && self.open && self.row_hover == Some(i))), 18.);

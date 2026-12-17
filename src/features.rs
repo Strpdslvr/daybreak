@@ -12,13 +12,11 @@ pub enum Kind {
     Spots,
     /// The last death.
     Death,
-    /// Why it does nothing here: not the player's own world.
-    Held,
 }
 impl Kind {
     /// Whether it is a number in the settings file.
     pub fn stored(&self) -> bool {
-        !matches!(self, Self::Key(_) | Self::Presets | Self::Spots | Self::Death | Self::Held)
+        !matches!(self, Self::Key(_) | Self::Presets | Self::Spots | Self::Death)
     }
 }
 /// Keys the player can change here or in Controls, which keeps them.
@@ -85,19 +83,29 @@ pub const GEAR: usize = 4;
 pub const SUPPLIES: usize = 5;
 pub const EFFECTS: usize = 6;
 pub const PICKS: usize = 7;
-pub const HUNGER: usize = 8;
-pub const SPOTS: usize = 9;
-pub const DEATH: usize = 10;
-pub const LIGHT: usize = 11;
-pub const ZOOM: usize = 12;
-pub const BRIGHT: usize = 13;
-pub const FIRE: usize = 14;
-pub const SETTINGS: usize = 15;
-pub const COUNT: usize = 16;
+pub const KEYSTROKES: usize = 8;
+pub const ATTACK: usize = 9;
+pub const PACE: usize = 10;
+pub const LIGHT_LEVEL: usize = 11;
+pub const USE: usize = 12;
+pub const HUNGER: usize = 13;
+pub const CHAT: usize = 14;
+pub const SPOTS: usize = 15;
+pub const DEATH: usize = 16;
+pub const LIGHT: usize = 17;
+pub const BORDERS: usize = 18;
+pub const ZOOM: usize = 19;
+pub const BRIGHT: usize = 20;
+pub const FIRE: usize = 21;
+pub const FOG: usize = 22;
+pub const FOV: usize = 23;
+pub const CLEAN: usize = 24;
+pub const SETTINGS: usize = 25;
+pub const COUNT: usize = 26;
 /// The first ones draw something the player can move.
-pub const ELEMENTS: usize = 8;
-/// New in 0.3. Someone who updates finds these switched off: their screen stays as they made it.
-pub const LATER: [usize; 6] = [COMPASS, SUPPLIES, PICKS, LIGHT, BRIGHT, FIRE];
+pub const ELEMENTS: usize = 13;
+/// New after 0.2. Someone who updates finds these switched off: their screen stays as they made it.
+pub const LATER: [usize; 16] = [COMPASS, SUPPLIES, PICKS, LIGHT, BRIGHT, FIRE, KEYSTROKES, ATTACK, PACE, LIGHT_LEVEL, USE, CHAT, BORDERS, FOG, FOV, CLEAN];
 pub const MAX_OPTS: usize = 8;
 
 pub static FEATURES: [Feature; COUNT] = [
@@ -154,15 +162,51 @@ pub static FEATURES: [Feature; COUNT] = [
         opts: &[toggle("names", "Names", true), Opt { key: "stay", label: "Show for", kind: Kind::Range { min: 2, max: 8, step: 1, unit: " s" }, default: 4 }, INK, LOOK, SIZE],
     },
     Feature {
+        key: "keystrokes", group: "On screen", name: "Keystrokes", icon: "item/oak_sign", fixed: false, on: false,
+        desc: "Your movement keys and clicks on screen, so you can see what you press.",
+        words: "wasd keys cps clicks mouse sprint jump sneak movement input", place: at(0., 1., 6., 6.),
+        opts: &[toggle("mouse", "Mouse buttons", true), toggle("cps", "Clicks per second", true), INK, LOOK, SIZE],
+    },
+    Feature {
+        key: "attack", group: "On screen", name: "Attack indicator", icon: "item/iron_sword", fixed: false, on: false,
+        desc: "A bar under your crosshair that fills as your swing comes back to full strength.",
+        words: "cooldown charge swing hit ready crit", place: at(0.5, 0.5, 0., 12.),
+        opts: &[toggle("hide", "Hide when full", true), INK, LOOK, SIZE],
+    },
+    Feature {
+        key: "pace", group: "On screen", name: "Pace", icon: "item/rabbit_foot", fixed: false, on: false,
+        desc: "How fast you are going, in blocks per second or kilometres per hour.",
+        words: "speed meter velocity movement blocks km/h walk sprint fly elytra", place: at(0., 0., 6., 48.),
+        opts: &[toggle("kmh", "Kilometres per hour", false), INK, LOOK, SIZE],
+    },
+    Feature {
+        key: "lightlevel", group: "On screen", name: "Light level", icon: "block/redstone_lamp_on", fixed: false, on: false,
+        desc: "How much light is where you stand, and whether monsters can appear there.",
+        words: "light level brightness spawn torch f7 dark safe", place: at(0., 0., 6., 59.),
+        opts: &[toggle("sky", "Sky light", true), toggle("warn", "Spawn warning", true), INK, LOOK, SIZE],
+    },
+    Feature {
+        key: "use", group: "On screen", name: "Item use", icon: "item/bow", fixed: false, on: false,
+        desc: "A bar under your crosshair while you eat, drink, draw a bow or use an item.",
+        words: "bow charge eat drink potion shield trident use progress", place: at(0.5, 0.5, 0., 32.),
+        opts: &[toggle("seconds", "Seconds left", true), INK, LOOK, SIZE],
+    },
+    Feature {
         key: "hunger", group: "On screen", name: "Hidden hunger", icon: "item/golden_carrot", fixed: false, on: true,
         desc: "A thin bar above your food shows saturation, which runs out first.",
         words: "saturation food hunger eat appleskin", place: at(0., 0., 0., 0.),
         opts: &[toggle("preview", "Preview what food gives", true)],
     },
     Feature {
+        key: "chat", group: "On screen", name: "Chat clock", icon: "item/paper", fixed: false, on: false,
+        desc: "Shows your world's time next to each chat message.",
+        words: "chat timestamp time message log history", place: at(0., 0., 0., 0.),
+        opts: &[toggle("h24", "24-hour clock", true)],
+    },
+    Feature {
         key: "spots", group: "In the world", name: "Waypoints", icon: "item/ender_eye", fixed: false, on: true,
-        desc: "Mark a spot and find your way back to it. Click a name to change it.",
-        words: "waypoint marker home base map location spot", place: at(0., 0., 0., 0.),
+        desc: "Mark where you stand, or add a spot by its coordinates. Click a name to change it.",
+        words: "waypoint marker home base map location spot coords coordinates paste clipboard add", place: at(0., 0., 0., 0.),
         opts: &[
             Opt { key: "list", label: "", kind: Kind::Spots, default: 0 },
             Opt { key: "names", label: "Show name", kind: Kind::Pick(&["Looking", "Always"]), default: 0 },
@@ -186,6 +230,12 @@ pub static FEATURES: [Feature; COUNT] = [
         ],
     },
     Feature {
+        key: "borders", group: "In the world", name: "Chunk borders", icon: "item/filled_map", fixed: false, on: false,
+        desc: "Lines on the ground at every chunk edge around you.",
+        words: "chunk grid border boundary 16 cells", place: at(0., 0., 0., 0.),
+        opts: &[Opt { key: "far", label: "How far", kind: Kind::Range { min: 1, max: 6, step: 1, unit: " chunks" }, default: 2 }],
+    },
+    Feature {
         key: "zoom", group: "View", name: "Zoom", icon: "item/spyglass", fixed: false, on: true,
         desc: "Hold a key to look closer. Scroll to change how close.",
         words: "optifine fov spyglass magnify", place: at(0., 0., 0., 0.),
@@ -197,10 +247,9 @@ pub static FEATURES: [Feature; COUNT] = [
     },
     Feature {
         key: "bright", group: "View", name: "Fullbright", icon: "item/glowstone_dust", fixed: false, on: false,
-        desc: "See in the dark, as if every corner had a torch.",
-        words: "gamma brightness night vision dark cave light", place: at(0., 0., 0., 0.),
+        desc: "See in the dark as if every corner had a torch, in your own worlds and on servers.",
+        words: "gamma brightness night vision dark cave light server", place: at(0., 0., 0., 0.),
         opts: &[
-            Opt { key: "own", label: "", kind: Kind::Held, default: 0 },
             Opt { key: "key", label: "On and off", kind: Kind::Key(BRIGHT_KEY), default: 0 },
             Opt { key: "by", label: "Strength", kind: Kind::Range { min: 20, max: 100, step: 10, unit: "%" }, default: 100 },
         ],
@@ -210,6 +259,24 @@ pub static FEATURES: [Feature; COUNT] = [
         desc: "Flames cover less of your view when you burn.",
         words: "burning lava overlay flames", place: at(0., 0., 0., 0.),
         opts: &[Opt { key: "how", label: "Flames", kind: Kind::Pick(&["Low", "Hidden"]), default: 0 }],
+    },
+    Feature {
+        key: "fog", group: "View", name: "Clear fog", icon: "block/glass", fixed: false, on: false,
+        desc: "See further through water, lava, powder snow and darkness.",
+        words: "fog clear water lava underwater view distance clarity blindness darkness", place: at(0., 0., 0., 0.),
+        opts: &[Opt { key: "how", label: "How", kind: Kind::Pick(&["Light", "Off"]), default: 0 }],
+    },
+    Feature {
+        key: "fov", group: "View", name: "Steady FOV", icon: "item/feather", fixed: false, on: false,
+        desc: "Keep your field of view still when you sprint, fly or get a speed boost.",
+        words: "fov field of view dynamic sprint speed motion sickness zoom steady", place: at(0., 0., 0., 0.),
+        opts: &[],
+    },
+    Feature {
+        key: "clean", group: "View", name: "Clean view", icon: "item/item_frame", fixed: false, on: false,
+        desc: "Hide your hand and the outline around the block you look at.",
+        words: "hide hand block outline selection box clean first person", place: at(0., 0., 0., 0.),
+        opts: &[toggle("hand", "Hide my hand", true), toggle("outline", "Hide block outline", true)],
     },
     Feature {
         key: "menu", group: "Daybreak", name: "Settings", icon: "block/sunflower_front", fixed: true, on: true,
@@ -232,11 +299,11 @@ pub struct Preset {
     pub icons: &'static [&'static str],
 }
 pub static PRESETS: [Preset; 3] = [
-    // coords, clock, compass, speed, gear, supplies, effects, picks, hunger, spots, death, light, zoom, bright, fire, menu.
-    // Safe light and fullbright are for moments, not for always, so no preset starts them.
-    Preset { name: "Minimal", desc: "Just where and when", on: [true, true, false, false, false, false, false, false, false, false, false, false, true, false, false, true], icons: &["item/map", "item/clock_20"] },
-    Preset { name: "Survival", desc: "Gear, food and the way home", on: [true, true, false, false, true, false, true, true, true, true, true, false, true, false, true, true], icons: &["item/map", "item/diamond_chestplate", "item/golden_carrot", "item/ender_eye"] },
-    Preset { name: "Everything", desc: "All of it, trim later", on: [true, true, true, true, true, true, true, true, true, true, true, false, true, false, true, true], icons: &["item/compass_20", "item/comparator", "item/diamond_chestplate", "item/bundle", "item/spyglass"] },
+    // coords, clock, compass, speed, gear, supplies, effects, picks, keystrokes, attack, pace, light level, use, hunger, chat,
+    // spots, death, light, borders, zoom, bright, fire, fog, fov, clean, menu.
+    Preset { name: "Minimal", desc: "Just where and when", on: [true, true, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, true, false, false, false, false, false, true], icons: &["item/map", "item/clock_20"] },
+    Preset { name: "Survival", desc: "Gear, food and the way home", on: [true, true, false, false, true, false, true, true, false, true, false, true, false, true, false, true, true, false, false, true, false, true, false, false, false, true], icons: &["item/map", "item/diamond_chestplate", "item/golden_carrot", "item/ender_eye"] },
+    Preset { name: "Everything", desc: "All of it, trim later", on: [true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, false, true, true, false, true, true, true, true, true], icons: &["item/compass_20", "item/comparator", "item/diamond_chestplate", "item/bundle", "item/spyglass"] },
 ];
 
 /// How well `query` (lower case) finds a feature: lower is better, `None` is no match.
@@ -276,8 +343,13 @@ mod tests {
         assert_eq!(find("optifine"), [ZOOM]);
         assert_eq!(find("gamma"), [BRIGHT]);
         assert_eq!(find("north"), [COMPASS]);
-        assert_eq!(find("spawn"), [LIGHT]);
+        let spawn = find("spawn");
+        assert!(spawn.contains(&LIGHT) && spawn.contains(&LIGHT_LEVEL));
         assert_eq!(find("torches"), [SUPPLIES]);
+        assert_eq!(find("cps"), [KEYSTROKES]);
+        assert_eq!(find("chunk"), [BORDERS]);
+        assert_eq!(find("timestamp"), [CHAT]);
+        assert_eq!(find("fog")[0], FOG);
         assert_eq!(find("zzz"), [] as [usize; 0]);
         assert_eq!(find("").len(), COUNT);
     }
