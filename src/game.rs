@@ -4,9 +4,47 @@ use crate::dark::{DOWN, Marks, UP, dark};
 use crate::pack::Pack;
 use crate::paint::Canvas;
 use crate::spots::{At, server_id};
-use mod_api::client::hud_layout::{Blend, GuiDraw, PoseOp};
+use mod_api::client::hud_layout::{Blend, PoseOp};
 use mod_api::*;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::ops::ControlFlow;
+
+/// The vanilla controls the HUD reads as held.
+const VANILLA_NAMES: [&str; 9] = ["key.forward", "key.back", "key.left", "key.right", "key.jump", "key.sneak", "key.sprint", "key.attack", "key.use"];
+thread_local! {
+    /// Resolved once at client setup: the game's movement, jump, sneak, sprint, attack and use controls.
+    static VANILLA_REFS: RefCell<[Option<VanillaKeyMappingRef>; VANILLA_NAMES.len()]> = RefCell::new([None; VANILLA_NAMES.len()]);
+    /// The block tag `minecraft:prevent_mob_spawning_inside`, looked up once.
+    static INSIDE_TAG: Cell<Option<TagKey<BlockKey>>> = const { Cell::new(None) };
+}
+/// Resolves the vanilla controls the HUD reads, once at client setup.
+pub fn bind_vanilla(host: &dyn ClientSetupContext) {
+    VANILLA_REFS.with(|refs| {
+        let mut refs = refs.borrow_mut();
+        for (slot, name) in refs.iter_mut().zip(VANILLA_NAMES) {
+            *slot = host.vanilla_key_mapping(name).ok();
+        }
+    });
+}
+/// Whether the player holds vanilla control `name` (a mapping name such as `key.forward`).
+pub fn held(host: &dyn ClientHost, name: &str) -> bool {
+    let Some(i) = VANILLA_NAMES.iter().position(|n| *n == name) else { return false };
+    let mut map = VANILLA_REFS.with(|refs| refs.borrow()[i]);
+    if map.is_none() {
+        map = host.vanilla_key_mapping(name).ok();
+        VANILLA_REFS.with(|refs| refs.borrow_mut()[i] = map);
+    }
+    let Some(map) = map else { return false };
+    match map.is_down(host) {
+        Ok(v) => v,
+        Err(_) => {
+            let fresh = host.vanilla_key_mapping(name).ok();
+            VANILLA_REFS.with(|refs| refs.borrow_mut()[i] = fresh);
+            fresh.is_some_and(|f| f.is_down(host).unwrap_or(false))
+        }
+    }
+}
 
 const SLOTS: [EquipmentSlot; 6] = [EquipmentSlot::Head, EquipmentSlot::Chest, EquipmentSlot::Legs, EquipmentSlot::Feet, EquipmentSlot::MainHand, EquipmentSlot::OffHand];
 
@@ -70,7 +108,7 @@ impl Reader {
         if let Some(stats) = host.client_session().client_frame_stats() {
             self.world.fps = stats.fps.round() as u32;
         }
-        let down = |name: &str| host.mapping_state(name).is_some_and(|(held, _)| held);
+        let down = |name: &str| held(host, name);
         let keys = Keys {
             forward: down("key.forward"), back: down("key.back"), left: down("key.left"), right: down("key.right"),
             jump: down("key.jump"), sneak: down("key.sneak"), sprint: down("key.sprint"),
@@ -144,7 +182,7 @@ impl Reader {
             Some([level.brightness(host, LightLayer::Block, feet)?, level.brightness(host, LightLayer::Sky, feet)?])
         });
         self.attack_speed = host.living(me).and_then(|l| l.attribute_value(host, "minecraft:attack_speed")).unwrap_or(4.);
-        let attack_down = host.mapping_state("key.attack").is_some_and(|(held, _)| held);
+        let attack_down = held(host, "key.attack");
         if attack_down && !self.attack_down {
             self.attack_ticks = 0.;
         } else {
@@ -170,25 +208,28 @@ impl Reader {
         let Some(me) = host.living(me) else { return };
         self.stacks.clear();
         self.world.gear.clear();
-        for stack in SLOTS.into_iter().filter_map(|s| me.equipment(host, s)) {
+        for stack in SLOTS.into_iter().filter_map(|s| me.with_equipment(host, s, |v| v.project())).flatten() {
             if let Some(max) = host.max_damage(stack.item()).filter(|m| *m > 0) {
                 self.world.gear.push(Gear { left: max.saturating_sub(stack.damage()), max });
                 self.stacks.push(stack);
             }
         }
+        let mut active = Vec::new();
+        let _ = me.visit_effects(host, &mut |e| {
+            active.push(e);
+            ControlFlow::Continue(())
+        });
         let (mut good, mut bad) = (false, false);
-        self.world.effects = me
-            .effects(host)
-            .unwrap_or_default()
+        self.world.effects = active
             .into_iter()
             .filter(|e| e.show_icon)
             .map(|e| {
-                let id = e.id.id(host).to_string();
+                let id = e.id.id(host).map(str::to_owned);
                 let first_row = e.id.category(host) == Some(EffectCategory::Beneficial);
                 (good, bad) = (good || first_row, bad || !first_row);
                 let level = if e.amplifier > 0 { host.translate(&format!("potion.potency.{}", e.amplifier)).unwrap_or_else(|| (e.amplifier + 1).to_string()) } else { String::new() };
-                let name = self.name(host, "effect", &id);
-                Effect { name: format!("{name} {level}").trim_end().to_owned(), icon: id.strip_prefix("minecraft:").map(|n| format!("mob_effect/{n}")), ticks: e.duration }
+                let name = self.name(host, "effect", id.as_deref().unwrap_or(""));
+                Effect { name: format!("{name} {level}").trim_end().to_owned(), icon: id.as_deref().and_then(|id| id.strip_prefix("minecraft:").map(|n| format!("mob_effect/{n}"))), ticks: e.duration }
             })
             .collect();
         // The game draws good effects in a first row of icons and the others in a second.
@@ -199,11 +240,11 @@ impl Reader {
         if let Some(n) = self.items.iter().position(|i| i.stack.same_item(stack) && (!i.varied || i.stack.same_components(stack))) {
             return n;
         }
-        let id = stack.item().id(host);
+        let id = stack.item().id(host).unwrap_or("").to_owned();
         let varied = id.ends_with("potion") || id.ends_with("tipped_arrow") || id.ends_with("enchanted_book");
         let mut one = if varied { stack.clone() } else { ItemStack::of(stack.item()) };
         let _ = one.set_count(1);
-        let name = host.hover_name(&one).ok().and_then(|t| host.text_string(&t).ok()).filter(|n| !n.is_empty()).unwrap_or_else(|| plain(&id));
+        let name = host.hover_name(&one).ok().map(|t| host.text_string(&t)).filter(|n| !n.is_empty()).unwrap_or_else(|| plain(&id));
         self.items.push(Item { stack: one, id, name, varied });
         self.items.len() - 1
     }
@@ -211,18 +252,23 @@ impl Reader {
     fn inventory(&mut self, host: &dyn ClientHost, player: PlayerRef, want: Want) {
         const HOTBAR_AND_BAG: u32 = 36;
         const CHEST: u32 = 38;
-        let Some(slots) = player.inventory_slots(host) else { return };
         let hand = player.selected_slot(host).map(|s| s as u32);
         let mut counts: HashMap<usize, u32> = HashMap::new();
         let (mut free, mut held, mut gliding) = (HOTBAR_AND_BAG, None, false);
-        for (slot, stack) in &slots {
-            let kind = self.kind(host, stack);
-            *counts.entry(kind).or_default() += stack.count();
-            free -= u32::from(*slot < HOTBAR_AND_BAG);
-            if Some(*slot) == hand && host.max_stack_size(stack.item()).is_some_and(|m| m > 1) {
-                held = Some(kind);
+        let seen = player.with_inventory(host, |inv| {
+            for (slot, view) in inv.iter() {
+                let Some(stack) = view.project() else { continue };
+                let kind = self.kind(host, &stack);
+                *counts.entry(kind).or_default() += stack.count();
+                free -= u32::from(slot < HOTBAR_AND_BAG);
+                if Some(slot) == hand && host.max_stack_size(stack.item()).is_some_and(|m| m > 1) {
+                    held = Some(kind);
+                }
+                gliding |= slot == CHEST && self.items[kind].id == "minecraft:elytra";
             }
-            gliding |= *slot == CHEST && self.items[kind].id == "minecraft:elytra";
+        });
+        if seen.is_none() {
+            return;
         }
         if want.supplies {
             self.world.free = free;
@@ -292,19 +338,32 @@ impl Reader {
             return *known;
         }
         let block = level.block(host, at);
-        let name = block.map(|b| b.id(host)).unwrap_or_default();
-        let name = name.strip_prefix("minecraft:").unwrap_or(&name);
+        let name = block.and_then(|b| b.id(host)).unwrap_or("");
+        let name = name.strip_prefix("minecraft:").unwrap_or(name);
         let never = matches!(name, "bedrock" | "barrier" | "ice") || ["leaves", "glass", "copper_grate"].iter().any(|n| name.ends_with(n));
         // Things with power and rails keep monsters from appearing in them.
         let wired = ["redstone_wire", "redstone_torch", "redstone_wall_torch", "lever", "tripwire"].contains(&name) || name.ends_with("_button") || name.ends_with("_pressure_plate");
         let [x, y, z] = at.map(f64::from);
         let inside = [x + 0.01, y + 0.01, z + 0.01, x + 0.99, y + 0.99, z + 0.99];
+        let inside_tag = INSIDE_TAG.with(|cell| {
+            if let Some(tag) = cell.get() {
+                return Some(tag);
+            }
+            let id = Identifier::parse("minecraft:prevent_mob_spawning_inside").ok()?;
+            let tag: TagKey<BlockKey> = host.tags().key(&id)?.typed();
+            cell.set(Some(tag));
+            Some(tag)
+        });
+        let blocks_spawning = match (block, inside_tag) {
+            (Some(b), Some(tag)) => host.tags().block_in_tag(b, tag) == Some(true),
+            _ => false,
+        };
         let ground = Ground {
             floor: !never && level.block_face_sturdy(host, at, BlockFace::Up, SupportType::Full) == Some(true) && host.block_states().light_emission(state).is_none_or(|l| l < 14),
             open: !wired
-                && level.collision_boxes(host, inside).is_some_and(|b| b.is_empty())
+                && level.has_collisions(host, inside) == Some(false)
                 && level.fluid_state(host, at).is_none_or(FluidState::is_empty)
-                && block.and_then(|b| host.block_in_tag(b, "minecraft:prevent_mob_spawning_inside")) != Some(true),
+                && !blocks_spawning,
         };
         self.ground.insert(state, ground);
         ground
@@ -315,14 +374,14 @@ impl Reader {
             return None;
         }
         if let Some(mount) = player.entity().vehicle(host).and_then(|v| v.kind(host)) {
-            let kind = mount.id(host).to_string();
+            let kind = mount.id(host).map(|id| id.as_str().to_owned()).unwrap_or_default();
             if !["boat", "raft", "minecart"].iter().any(|k| kind.contains(k)) {
                 return None;
             }
         }
         let now = player.food(host)?;
         let me = host.living(player.entity());
-        let held = [EquipmentSlot::MainHand, EquipmentSlot::OffHand].into_iter().filter_map(|s| me?.equipment(host, s));
+        let held = [EquipmentSlot::MainHand, EquipmentSlot::OffHand].into_iter().filter_map(|s| me?.with_equipment(host, s, |v| v.project())).flatten();
         let gain = held.filter_map(|s| meal(host, &s)).find(|m| player.can_eat(host, m.2) == Some(true)).map(|(nutrition, saturation, _)| {
             let level = (now.level + nutrition).min(20);
             (level, (now.saturation + saturation).min(level as f32))
@@ -402,11 +461,11 @@ impl Canvas for Screen<'_> {
     fn texture(&mut self, path: &str, side: i32, [x, y, w, h]: [f32; 4], argb: u32) {
         let scale = side as f32;
         // A texture the game does not have draws nothing; the words beside it still say what it is.
-        let _ = self.draw.gui_paint(&[
-            GuiDraw::Push(vec![PoseOp::Translate(x, y), PoseOp::Scale(w / scale, h / scale)]),
-            GuiDraw::Blit { texture: path.to_owned().into(), blend: Blend::Textured, x: 0, y: 0, w: side, h: side, uv: [0., 0.], src: [side, side], tex: [side, side], color: argb },
-            GuiDraw::Pop,
-        ]);
+        let _ = self.draw.draw_gui(&mut |canvas| {
+            canvas.scope(&[PoseOp::Translate(x, y), PoseOp::Scale(w / scale, h / scale)], None, &mut |c| {
+                c.blit(path, [0., 0., scale, scale], GuiBlitRegion::new([0., 0.], [side, side], [side, side]), argb, Blend::Textured)
+            })
+        });
     }
     fn gear(&mut self, n: usize, at: [f32; 2], size: f32) {
         if let Some(stack) = self.stacks.get(n) {
@@ -418,11 +477,12 @@ impl Canvas for Screen<'_> {
             self.draw.item_stack(&item.stack, at, size);
         }
     }
-    fn clip(&mut self, rect: [f32; 4]) {
-        let _ = self.draw.push_clip(rect);
-    }
-    fn unclip(&mut self) {
-        let _ = self.draw.pop_clip();
+    fn clip(&mut self, rect: [f32; 4], draw: &mut dyn FnMut(&mut dyn Canvas)) {
+        let (host, stacks, items) = (self.host, self.stacks, self.items);
+        let _ = self.draw.with_scissor(rect, &mut |d| {
+            let mut inner = Screen { host, draw: d, stacks, items };
+            draw(&mut inner);
+        });
     }
     fn project(&self, at: [f64; 3]) -> Option<[f32; 2]> {
         let ([x, y, _], [w, h]) = (self.host.project(at)?, self.draw.size());
@@ -430,13 +490,16 @@ impl Canvas for Screen<'_> {
     }
 }
 
-/// The flames of burning, lower than the game's own. Its corners are laid out half the view's depth ahead.
+/// The flames of burning, lower than the game's own.
 pub fn low_fire(draw: &mut dyn CameraDrawContext) {
+    // Camera-space quads go through the hand projection (70 degrees, near plane 0.05). Vanilla's screen quads sit
+    // on the near plane (clip z 0, w 1): corners scaled by it land in the same place on screen.
+    const NEAR: f32 = 0.05;
     for (dx, angle) in [(0.24_f32, -10_f32), (-0.24, 10.)] {
         let (s, c) = angle.to_radians().sin_cos();
-        // Each sheet stands half the view's depth and turns about the middle; then it moves to its side, and half
-        // its height lower than vanilla's place.
-        let corner = |x: f32, y: f32| [x * c - 0.5 * s + dx, y - 0.5, -0.5];
+        // Each sheet stands half the view's depth and turns about the middle; then it moves to its side, and lower
+        // than the game's own flames, so only the top of the sheet shows.
+        let corner = |x: f32, y: f32| [(x * c - 0.5 * s + dx) * NEAR, (y - 0.5) * NEAR, -NEAR];
         let corners = [corner(-0.5, -0.5), corner(0.5, -0.5), corner(0.5, 0.5), corner(-0.5, 0.5)];
         // Inside the sheet: a coordinate of exactly 1 wraps round to 0.
         draw.sprite("block/fire_1", corners, [[0.999, 0.999], [0.001, 0.999], [0.001, 0.001], [0.999, 0.001]], 0xE5FF_FFFF);

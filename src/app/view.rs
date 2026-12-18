@@ -20,10 +20,10 @@ impl Rows {
     }
 }
 #[derive(Clone, Copy, Default)]
-struct Look {
-    icon: bool,
-    fill: bool,
-    plain: bool,
+pub(super) struct Look {
+    pub(super) icon: bool,
+    pub(super) fill: bool,
+    pub(super) plain: bool,
 }
 
 pub(super) use crate::clock::clock;
@@ -109,14 +109,14 @@ impl Unfold {
 
 impl App {
     // ---- Controls ------------------------------------------------------------
-    fn switch(&self, p: &mut Painter, id: Id, x: f32, y: f32, on: bool, z: Zone) {
+    pub(super) fn switch(&self, p: &mut Painter, id: Id, x: f32, y: f32, on: bool, z: Zone) {
         let hover = p.m.ease(part(id, "h"), f32::from(u8::from(z.hover)), 24.);
         let t = p.m.spring(part(id, "t"), f32::from(u8::from(on)), 4.6, 0.52);
         let press = p.m.ease(part(id, "p"), f32::from(u8::from(z.held)), 60.);
         switch(p, x, y, on, t, hover, press);
     }
     /// A small text button. Returns its width and whether it was pressed.
-    fn button(&mut self, p: &mut Painter, id: Id, x: f32, y: f32, label: &str, show: bool, look: Look) -> (f32, bool) {
+    pub(super) fn button(&mut self, p: &mut Painter, id: Id, x: f32, y: f32, label: &str, show: bool, look: Look) -> (f32, bool) {
         let a = p.m.ease(part(id, "v"), f32::from(u8::from(show)), 22.);
         let w = p.width(label) + if look.icon { 22. } else { 12. };
         if a < 0.02 {
@@ -143,7 +143,7 @@ impl App {
         p.pop();
         (w, z.hit)
     }
-    fn choices(&mut self, p: &mut Painter, rid: Id, right: f32, items: &[&str], f: usize, o: usize) {
+    pub(super) fn choices(&mut self, p: &mut Painter, rid: Id, right: f32, items: &[&str], f: usize, o: usize) {
         let now = self.doc.val[f][o] as usize;
         let widths: Vec<f32> = items.iter().map(|i| p.width(i) + 12.).collect();
         let w: f32 = widths.iter().sum();
@@ -165,7 +165,7 @@ impl App {
         }
     }
     #[allow(clippy::too_many_arguments)]
-    fn slider(&mut self, p: &mut Painter, rid: Id, right: f32, w: f32, [min, max, step]: [i16; 3], f: usize, o: usize) {
+    pub(super) fn slider(&mut self, p: &mut Painter, rid: Id, right: f32, w: f32, [min, max, step]: [i16; 3], f: usize, o: usize) {
         let (x, cid) = (right - w, nth(rid, 0));
         let z = p.zone(cid, x - 4., 0., w + 8., 15.);
         if z.hit {
@@ -197,7 +197,7 @@ impl App {
         p.fill(cx - tw / 2., 7.5 + th / 2., tw, 1., INK, 0.8);
         p.plate(cx - tw / 2., 7.5 - th / 2., tw, th, SNOW, 1.);
     }
-    fn inks(&mut self, p: &mut Painter, rid: Id, right: f32, f: usize, o: usize) {
+    pub(super) fn inks(&mut self, p: &mut Painter, rid: Id, right: f32, f: usize, o: usize) {
         let (x, now) = (right - INKS.len() as f32 * 14. + 2., self.doc.val[f][o] as usize);
         let ring = p.m.spring(part(rid, "ring"), now as f32, 7., 0.7);
         p.outline(x + ring * 14. - 2., 0., 14., 15., SNOW, 1.);
@@ -255,15 +255,25 @@ impl App {
             p.fill(w - 3., y, 2., len, LINE, 0.55 + (self.bar * 3.).min(0.45));
         }
     }
-    fn list(&mut self, p: &mut Painter, w: f32, h: f32) {
-        let query = self.query.trim().to_lowercase();
-        let found = find(&query);
+    pub(super) fn list(&mut self, p: &mut Painter, w: f32, h: f32) {
+        let text = self.query.trim();
+        let empty = text.is_empty();
+        let (found, bits): (Vec<usize>, [u32; COUNT]) = if empty {
+            ((0..COUNT).collect(), [0; COUNT])
+        } else {
+            let hits = crate::search::search(text, false);
+            let mut bits = [0u32; COUNT];
+            for h in &hits {
+                bits[h.feature] = h.name_bits;
+            }
+            (hits.iter().map(|h| h.feature).collect(), bits)
+        };
         let mut at = [None; COUNT];
         let mut heads: Vec<(&str, f32)> = Vec::new();
         let mut y = 5.;
         for &i in &found {
             let group = FEATURES[i].group;
-            if query.is_empty() && heads.last().is_none_or(|g| g.0 != group) {
+            if empty && heads.last().is_none_or(|g| g.0 != group) {
                 y += if y > 5. { 5. } else { 0. };
                 heads.push((group, y));
                 y += 12.;
@@ -316,15 +326,23 @@ impl App {
                 p.fill(11., 18., 10. - hop * 1.5, 1., INK, 0.35 + 0.25 * hop);
                 p.icon(f.icon, 8., 2. - hop * 2.2, lerp(0.5, 1., on));
                 let c = mix(mix(ASH, SNOW, on), SNOW, e);
-                match f.name.to_lowercase().find(&query).filter(|_| !query.is_empty()) {
-                    Some(s) => {
-                        let mut x = 29.;
-                        for (t, c) in [(&f.name[..s], c), (&f.name[s..s + query.len()], AMBER), (&f.name[s + query.len()..], c)] {
-                            p.text(t, x, 6., c, 1.);
-                            x += if t.is_empty() { 0. } else { p.width(t) + 1. };
+                let b = bits[i];
+                if b == 0 {
+                    p.text(f.name, 29., 6., c, 1.);
+                } else {
+                    let mut x = 29.;
+                    let mut a = 0;
+                    while a < f.name.len() {
+                        let m = b >> a & 1 == 1;
+                        let mut e = a + 1;
+                        while e < f.name.len() && (b >> e & 1 == 1) == m {
+                            e += 1;
                         }
+                        let part = &f.name[a..e];
+                        p.text(part, x, 6., if m { AMBER } else { c }, 1.);
+                        x += p.width(part) + 1.;
+                        a = e;
                     }
-                    None => p.text(f.name, 29., 6., c, 1.),
                 }
                 let new = p.m.ease(part(rid, "new"), f32::from(u8::from(self.fresh[i])), 12.);
                 p.fill(33. + p.width(f.name), 8., 3., 3., AMBER, new * (0.75 + 0.25 * (p.m.now * 4.).sin()));

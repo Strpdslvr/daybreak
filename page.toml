@@ -30,7 +30,9 @@ Press **Right Shift** to open the menu. Type to search, drag anything on your sc
 - **Steady FOV:** keep your field of view still when you sprint, fly or get a speed boost.
 - **Clean view:** hide your hand and the block outline you look at (separate toggles).
 
-The first time you enter a world, pick Minimal, Survival or Everything as a starting point. Everything can be changed later, including the keys, sounds, blur and motion.
+Under **Settings > Style** the menu can switch to a **Floating** ClickGUI: six panels you can drag anywhere, with a search that also finds setting names and typos, soft notes as you click, and a layout it remembers.
+
+The first time you enter a world, pick Minimal, Survival or Everything as a starting point. Everything can be changed later, including the keys, sounds, style, blur and motion.
 
 Daybreak runs only on your computer. It sends nothing to servers and automates nothing.
 """

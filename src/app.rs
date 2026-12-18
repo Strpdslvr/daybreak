@@ -4,8 +4,10 @@ use crate::features::*;
 use crate::motion::{Id, id, lerp, nth, out_cubic};
 use crate::paint::*;
 use crate::sky::{self, Sky, switch};
+use crate::sound::Cue;
 use crate::spots::{At, Book, MAX_NAME, dimension_name, tidy};
 
+mod panels;
 mod view;
 
 /// What the game told us this tick.
@@ -220,6 +222,9 @@ pub struct App {
     jobs: Vec<(f32, usize, bool)>,
     pub acts: Vec<Act>,
     pub sounds: Vec<Snd>,
+    /// The floating menu's sounds, drained by the game glue after the frame.
+    pub cues: Vec<(Cue, f32)>,
+    gui: panels::Gui,
 }
 
 impl App {
@@ -228,7 +233,7 @@ impl App {
             doc, book: Book::default(), undo: Vec::new(), open: false, p: 0., welcome, card: false, wp: 0., preset: 1, sel: COORDS, sel_t: 9., dir: 1., query: String::new(),
             scroll: [0.; 2], bar: 0., reveal: None, drag: None, grab: [0.; 2], from: [0.; 2], before: doc, rects: [None; ELEMENTS], size: [[0.; 2]; ELEMENTS], push: [0.; ELEMENTS],
             guide: [None; 2], guide_at: [0.; 2], row_hover: None, el_hover: None, typed: 9., binding: None, keys: std::array::from_fn(|i| Cap { label: key_label(KEYS[i].default), changed: false }),
-            naming: None, kept: false, spot_hover: None, want_mark: false, want_add: false, xyz: Default::default(), xyz_at: None, clip: None, calm: 0, zoom: [1., 0.], glow: 0., feed: Vec::new(), fresh: [false; COUNT], toast: None, jobs: Vec::new(), acts: Vec::new(), sounds: Vec::new(),
+            naming: None, kept: false, spot_hover: None, want_mark: false, want_add: false, xyz: Default::default(), xyz_at: None, clip: None, calm: 0, zoom: [1., 0.], glow: 0., feed: Vec::new(), fresh: [false; COUNT], toast: None, jobs: Vec::new(), acts: Vec::new(), sounds: Vec::new(), cues: Vec::new(), gui: panels::Gui::default(),
         }
     }
     pub fn reduced(&self) -> bool {
@@ -245,8 +250,38 @@ impl App {
     pub fn busy(&self) -> bool {
         self.p > 0. || self.wp > 0.
     }
+    /// Whether the floating ClickGUI is the chosen style.
+    pub fn floating(&self) -> bool {
+        self.doc.get(SETTINGS, "style") == 1
+    }
+    fn cue(&mut self, c: Cue, pitch: f32) {
+        self.cues.push((c, pitch));
+    }
+    /// The right mouse button went down while no key was being asked for.
+    pub fn right_click(&mut self) {
+        if self.floating() && self.binding.is_none() {
+            self.gui.rpress = true;
+            self.gui.rdelay = 1;
+        }
+    }
+    /// Classic plays the game's own sounds; the floating style plays its synth.
     fn play(&mut self, s: Snd) {
-        self.sounds.push(s);
+        if self.floating() {
+            let (c, p) = match s {
+                Snd::Click => (Cue::Click, 1.),
+                Snd::On => (Cue::On, 1.5),
+                Snd::Off => (Cue::Off, 1.5),
+                Snd::Tick => (Cue::Tick, 1.),
+                Snd::Snap => (Cue::Snap, 1.),
+                Snd::Drop => (Cue::Drop, 1.),
+                Snd::Open => (Cue::Open, 1.),
+                Snd::Close => (Cue::Close, 1.),
+                Snd::Step(n) => (Cue::On, 1. + 0.06 * f32::from(n)),
+            };
+            self.cues.push((c, p));
+        } else {
+            self.sounds.push(s);
+        }
     }
     fn remember(&mut self, before: Doc, book: Book) {
         if before != self.doc || book != self.book {
@@ -270,7 +305,11 @@ impl App {
         if let Some((doc, book)) = self.undo.pop() {
             (self.doc, self.book, self.naming) = (doc, book, None);
             self.jobs.clear();
-            self.play(Snd::Off);
+            if self.floating() {
+                self.cue(Cue::Undo, 1.);
+            } else {
+                self.play(Snd::Off);
+            }
         }
     }
     fn flip(&mut self, i: usize) {
@@ -296,6 +335,7 @@ impl App {
 
     // ---- What the game tells us ------------------------------------------
     pub fn opened(&mut self) {
+        self.gui.clear();
         (self.query, self.binding, self.naming, self.xyz_at, self.drag, self.typed) = (String::new(), None, None, None, None, 9.);
         // They found it, so the hint can go.
         if let Some((_, age)) = &mut self.toast {
@@ -315,6 +355,7 @@ impl App {
         }
         self.finish_naming();
         (self.open, self.drag, self.binding, self.xyz_at, self.guide) = (false, None, None, None, [None; 2]);
+        self.gui.clear();
         self.acts.push(Act::Save);
     }
     pub fn typed(&mut self, c: char) {
@@ -331,12 +372,20 @@ impl App {
             }
         } else if self.open && self.binding.is_none() && !c.is_control() && (c != ' ' || !self.query.is_empty()) && self.query.chars().count() < 24 {
             self.query.push(c);
-            self.searched();
+            if self.floating() {
+                self.cue(Cue::Type, 1.);
+                self.after_type();
+            } else {
+                self.searched();
+            }
         }
     }
     fn searched(&mut self) {
         (self.typed, self.scroll[0]) = (0., 0.);
-        if let Some(&first) = find(&self.query).first() && !self.query.trim().is_empty() {
+        if self.query.trim().is_empty() {
+            return;
+        }
+        if let Some(first) = crate::search::search(&self.query, false).first().map(|h| h.feature) {
             self.pick(first);
         }
     }
@@ -397,18 +446,34 @@ impl App {
             }
             return true;
         }
+        if self.floating() && matches!(name, "down" | "up" | "enter" | "keypad.enter") {
+            match name {
+                "down" => self.float_arrow(1),
+                "up" => self.float_arrow(-1),
+                _ if !repeat => self.float_enter(),
+                _ => {}
+            }
+            return true;
+        }
         match name {
             "z" if ctrl => self.undo(),
             "escape" if !self.query.is_empty() => {
                 self.query.clear();
                 self.typed = 0.;
+                if self.floating() {
+                    self.cue(Cue::Click, 1.);
+                }
             }
             "backspace" => {
                 if ctrl { self.query.clear() } else { _ = self.query.pop() }
-                self.searched();
+                if self.floating() {
+                    self.after_type();
+                } else {
+                    self.searched();
+                }
             }
             "down" | "up" => {
-                let found = find(&self.query);
+                let found = if self.query.trim().is_empty() { (0..COUNT).collect::<Vec<_>>() } else { crate::search::find(&self.query, false) };
                 let at = found.iter().position(|&i| i == self.sel);
                 let to = match (at, name) {
                     (Some(i), "down") => (i + 1).min(found.len().saturating_sub(1)),
@@ -421,7 +486,7 @@ impl App {
                     self.play(Snd::Tick);
                 }
             }
-            "enter" | "keypad.enter" if !repeat && !FEATURES[self.sel].fixed && find(&self.query).contains(&self.sel) => self.flip(self.sel),
+            "enter" | "keypad.enter" if !repeat && !FEATURES[self.sel].fixed && (self.query.trim().is_empty() || crate::search::find(&self.query, false).contains(&self.sel)) => self.flip(self.sel),
             _ => return false,
         }
         true
@@ -661,7 +726,11 @@ impl App {
         });
         for (i, on) in due {
             self.doc.on[i] = on;
-            self.play(Snd::Step(i as u8));
+            if self.floating() {
+                self.float_job(i, on);
+            } else {
+                self.play(Snd::Step(i as u8));
+            }
         }
         self.p = Self::go(p, self.p, self.open && self.drag.is_none(), 0.28, 0.16);
         self.wp = Self::go(p, self.wp, self.card, 0.34, 0.16);
@@ -689,7 +758,11 @@ impl App {
             self.element(p, world, i);
         }
         self.row_hover = None;
-        self.menu(p, world);
+        if self.floating() {
+            self.floating_menu(p, world);
+        } else {
+            self.menu(p, world);
+        }
         // A click anywhere else keeps the name as typed.
         if click && !self.kept {
             self.finish_naming();
@@ -1351,5 +1424,124 @@ mod tests {
         assert_eq!((clock(6000, false), clock(18000, false)), ("12:00 pm".into(), "12:00 am".into()));
         assert_eq!((left(20), left(0), left(1199), left(-1), left(72000)), ("0:01".into(), "0:00".into(), "1:00".into(), "\u{221e}".into(), "1:00:00".into()));
         assert_eq!((facing(0.), facing(180.), facing(-180.), facing(-90.), facing(725.)), ("south", "north", "north", "east", "south"));
+    }
+
+
+    fn floating() -> Rig {
+        let mut r = Rig::new(false);
+        let idx = FEATURES[SETTINGS].opts.iter().position(|o| o.key == "style").unwrap();
+        r.app.doc.val[SETTINGS][idx] = 1;
+        r
+    }
+    #[test]
+    fn the_floating_menu_shows_six_panels_and_a_click_toggles() {
+        let mut r = floating();
+        r.app.opened();
+        r.run(1400, FAR);
+        for p in PANELS.iter() {
+            assert!(r.shows(p.title), "{}", p.title);
+        }
+        assert!(r.shows("Coordinates") && r.shows("Hidden hunger"));
+        let at = r.find("Compass");
+        r.click([at[0] + 4., at[1] + 3.]);
+        r.run(200, FAR);
+        assert!(r.app.doc.on[COMPASS]);
+        assert!(r.app.cues.iter().any(|c| c.0 == Cue::On), "a note for the new module: {:?}", r.app.cues);
+        assert!(r.app.sounds.is_empty(), "the floating style does not play the game's sounds");
+        assert!(r.app.key("key.keyboard.z", true, false, ""));
+        assert!(!r.app.doc.on[COMPASS]);
+        assert!(r.app.cues.iter().any(|c| c.0 == Cue::Undo));
+    }
+    #[test]
+    fn right_click_opens_the_options_and_a_click_inside_them_is_their_own() {
+        let mut r = floating();
+        r.app.opened();
+        r.run(1400, FAR);
+        let at = r.find("Armor and tools");
+        r.run(100, at);
+        r.app.right_click();
+        r.run(80, at);
+        let pi = panel_of(GEAR);
+        assert_eq!(r.app.doc.panes[pi].open, GEAR as i16);
+        r.run(700, at);
+        let at = r.find("Percent");
+        r.click([at[0] + 3., at[1] + 3.]);
+        r.run(100, FAR);
+        assert_eq!(r.app.doc.get(GEAR, "show"), 1);
+        assert!(r.app.doc.on[GEAR], "the module itself was not turned off");
+    }
+    #[test]
+    fn floating_search_folds_what_does_not_match_and_enter_toggles_the_best() {
+        let mut r = floating();
+        r.app.opened();
+        r.run(1400, FAR);
+        "armor".chars().for_each(|c| r.app.typed(c));
+        r.run(900, FAR);
+        assert!(r.shows("Armor") && r.shows("tools"), "the matched letters are drawn, so the name comes in pieces");
+        assert!(!r.shows("Clock"), "rows that do not match fold away");
+        assert!(r.app.key("key.keyboard.enter", false, false, ""));
+        assert!(!r.app.doc.on[GEAR]);
+        assert!(r.app.key("key.keyboard.escape", false, false, ""));
+        r.run(900, FAR);
+        assert!(r.app.query.is_empty() && r.shows("Clock"));
+        "zzz".chars().for_each(|c| r.app.typed(c));
+        r.run(600, FAR);
+        assert!(r.shows("Nothing matches"));
+    }
+    #[test]
+    fn floating_headers_fold_and_drag_and_are_remembered() {
+        let mut r = floating();
+        r.app.opened();
+        r.run(1400, FAR);
+        let at = r.find("Action");
+        r.click([at[0] + 4., at[1] + 3.]);
+        r.run(600, FAR);
+        assert!(r.app.doc.panes[PANEL_ACTION].folded && r.app.doc.panes[PANEL_ACTION].placed);
+        let at = r.find("Daybreak");
+        let before = r.app.doc.panes[PANEL_DAYBREAK];
+        r.run(100, [at[0] + 3., at[1] + 3.]);
+        r.ptr.press([at[0] + 3., at[1] + 3.]);
+        r.run(16, [at[0] + 3., at[1] + 3.]);
+        r.run(16, [at[0] - 60., at[1] + 90.]);
+        r.run(16, [at[0] - 120., at[1] + 150.]);
+        r.ptr.release([at[0] - 120., at[1] + 150.]);
+        r.run(400, [at[0] - 120., at[1] + 150.]);
+        let after = r.app.doc.panes[PANEL_DAYBREAK];
+        assert!(after.placed && (after.x != before.x || after.y != before.y), "{before:?} -> {after:?}");
+    }
+    #[test]
+    fn a_floating_preset_flips_everything_in_one_undo_step() {
+        let mut r = floating();
+        r.app.opened();
+        r.run(1400, FAR);
+        let at = r.find("Settings");
+        r.click([at[0] + 4., at[1] + 3.]);
+        r.run(800, FAR);
+        let at = r.find("Minimal");
+        r.click([at[0] + 4., at[1] + 3.]);
+        r.run(1200, FAR);
+        assert_eq!(r.app.doc.on, PRESETS[0].on);
+        assert!(r.app.key("key.keyboard.z", true, false, ""));
+        assert_eq!(r.app.doc.on, Doc::default().on);
+    }
+    #[test]
+    fn every_floating_drawer_draws_on_every_window() {
+        for (size, px) in [([320., 240.], 1.), ([427., 240.], 3.), ([480., 270.], 4.), ([960., 540.], 2.), ([1920., 1080.], 1.)] {
+            let mut r = floating();
+            (r.size, r.px) = (size, px);
+            r.app.opened();
+            let mid = [size[0] / 2., size[1] / 2.];
+            r.run(400, mid);
+            for pi in 0..PANEL_COUNT {
+                for &f in PANELS[pi].ids {
+                    r.app.doc.panes[pi].open = f as i16;
+                    r.run(120, mid);
+                }
+                r.app.doc.panes[pi].open = -1;
+            }
+            let idx = FEATURES[SETTINGS].opts.iter().position(|o| o.key == "motion").unwrap();
+            r.app.doc.val[SETTINGS][idx] = 1;
+            r.run(120, mid);
+        }
     }
 }

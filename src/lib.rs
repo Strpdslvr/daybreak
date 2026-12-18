@@ -12,32 +12,235 @@ mod hud;
 mod motion;
 mod pack;
 mod paint;
+mod search;
 mod sky;
+mod sound;
 mod spots;
 
-use app::{Act, App};
+use app::{Act, App, Snd};
 use dark::Marks;
 use doc::Doc;
-use features::{BORDERS, BRIGHT, BRIGHT_KEY, EFFECTS, FIRE, KEYS, LIGHT, LIGHT_KEY, MARK_KEY, MENU_KEY, PICKS, SUPPLIES, ZOOM, ZOOM_KEY};
+use features::{BORDERS, BRIGHT, BRIGHT_KEY, EFFECTS, FIRE, KEYS, LIGHT, LIGHT_KEY, MARK_KEY, MENU_KEY, PICKS, SETTINGS, SUPPLIES, ZOOM, ZOOM_KEY};
 use game::{Reader, Screen, Want};
+use mod_api::prelude::AudioClientHost;
 use mod_api::*;
 use motion::Motion;
 use paint::{AWAY, INKS, Painter, Pointer};
 use spots::Book;
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Mutex;
 use std::{fs, path::PathBuf, time::Instant};
 
-/// How strong fullbright is, as the bits of an `f32`. The game reads it while it draws.
+/// How strong fullbright is, as the bits of an `f32`: 0 off, 1 full. The game reads it while it draws.
 static GLOW: AtomicU32 = AtomicU32::new(0);
-/// Called from inside the game (`src/mixins/fullbright.rs`) with the night vision it would light the world with. That
-/// light is 60% grey at 1, so full white takes a little more.
-pub fn night_vision(value: f32) -> f32 {
-    value.max(f32::from_bits(GLOW.load(Ordering::Relaxed)) / 0.6)
+/// The lightmap brightness the game would use without us, the value we wrote last, and whether we raised it.
+static BRIGHTNESS: Mutex<[f32; 3]> = Mutex::new([0.5, 0.5, 0.]);
+
+/// Called from inside the game (`src/mixins/fullbright.rs`) on the renderer's own brightness (the player's Brightness
+/// option, 0 to 1) and returns the one to draw with. Fullbright raises it along the same lightmap curve the option
+/// uses: on a light level 0 cell (the overworld's ambient light is about 0.039) the curve gives this much light.
+pub fn lightmap_brightness(gamma: f32) -> f32 {
+    let glow = f32::from_bits(GLOW.load(Ordering::Relaxed)).clamp(0., 1.);
+    let mut state = BRIGHTNESS.lock().unwrap_or_else(|e| e.into_inner());
+    let [base, written, lifted] = *state;
+    // The game wrote it since our last draw (an option changed or the renderer was rebuilt): that is the new base.
+    let base = if lifted > 0. && (gamma - written).abs() <= 1e-4 { base } else { gamma };
+    if glow < 0.004 {
+        *state = [base, base, 0.];
+        return base;
+    }
+    let out = raised_brightness(base, glow);
+    *state = [base, out, 1.];
+    out
+}
+/// `base` brightness (the player's Brightness option) raised so a cell at the ambient floor reaches `glow`.
+fn raised_brightness(base: f32, glow: f32) -> f32 {
+    if glow < 0.004 {
+        return base;
+    }
+    // Lightmap: out = c * (1 - b + b * notGamma(max) / max) = c + b * (notGamma(c) - c) for a cell of colour c,
+    // b the brightness, notGamma(m) = 1 - (1 - m)^4. Pick b so a cell at the ambient floor (the overworld's
+    // visual/ambient_light_color, #0a0a0a, 0.0392) reaches `glow`.
+    const M: f32 = 0.0392;
+    let curved = 1. - (1. - M).powi(4);
+    base + ((glow - M) / (curved - M)).clamp(0., 20.)
+}
+
+/// The player's own controls, resolved once at client setup.
+struct Bindings {
+    keys: [Option<ModKeyMappingRef>; KEYS.len()],
+}
+impl Default for Bindings {
+    fn default() -> Self {
+        Self { keys: [None; KEYS.len()] }
+    }
+}
+thread_local! {
+    static BINDINGS: RefCell<Bindings> = RefCell::new(Bindings::default());
+}
+/// Resolves this mod's keys and the vanilla controls once, at client setup.
+fn bind_keys(host: &dyn ClientSetupContext) {
+    BINDINGS.with(|b| {
+        let mut b = b.borrow_mut();
+        for (slot, key) in b.keys.iter_mut().zip(KEYS.iter()) {
+            *slot = host.mod_key_mapping(ID, key.id).ok();
+        }
+    });
+    game::bind_vanilla(host);
+}
+/// The current binding name of key `i` and whether it differs from the default.
+fn key_binding(host: &dyn ClientHost, i: usize) -> (String, bool) {
+    let key = &KEYS[i];
+    let resolve = || BINDINGS.with(|b| b.borrow().keys[i]);
+    let mut mapping = resolve();
+    if mapping.is_none() {
+        mapping = host.mod_key_mapping(ID, key.id).ok();
+        BINDINGS.with(|b| b.borrow_mut().keys[i] = mapping);
+    }
+    let read = |m: ModKeyMappingRef| match m.binding(host) {
+        Ok((name, mods)) => Some((name.to_owned(), name != key.default || mods.bits != 0)),
+        Err(_) => None,
+    };
+    if let Some((name, changed)) = mapping.and_then(read) {
+        return (name, changed);
+    }
+    let fresh = host.mod_key_mapping(ID, key.id).ok();
+    BINDINGS.with(|b| b.borrow_mut().keys[i] = fresh);
+    fresh.and_then(read).unwrap_or_else(|| (key.default.to_owned(), false))
+}
+/// Whether this mod's key `i` is held.
+fn key_down(host: &dyn ClientHost, i: usize) -> bool {
+    let mut mapping = BINDINGS.with(|b| b.borrow().keys[i]);
+    if mapping.is_none() {
+        mapping = host.mod_key_mapping(ID, KEYS[i].id).ok();
+        BINDINGS.with(|b| b.borrow_mut().keys[i] = mapping);
+    }
+    let Some(mapping) = mapping else { return false };
+    match mapping.is_down(host) {
+        Ok(v) => v,
+        Err(_) => {
+            let fresh = host.mod_key_mapping(ID, KEYS[i].id).ok();
+            BINDINGS.with(|b| b.borrow_mut().keys[i] = fresh);
+            fresh.is_some_and(|m| m.is_down(host).unwrap_or(false))
+        }
+    }
+}
+/// Takes one pending click of this mod's key `i`.
+fn key_click(host: &mut dyn ClientHost, i: usize) -> bool {
+    let mut mapping = BINDINGS.with(|b| b.borrow().keys[i]);
+    if mapping.is_none() {
+        mapping = host.mod_key_mapping(ID, KEYS[i].id).ok();
+        BINDINGS.with(|b| b.borrow_mut().keys[i] = mapping);
+    }
+    let Some(mapping) = mapping else { return false };
+    match mapping.consume_click(host) {
+        Ok(v) => v,
+        Err(_) => {
+            let fresh = host.mod_key_mapping(ID, KEYS[i].id).ok();
+            BINDINGS.with(|b| b.borrow_mut().keys[i] = fresh);
+            fresh.is_some_and(|m| m.consume_click(host).unwrap_or(false))
+        }
+    }
+}
+/// Binds this mod's key `i` to `key`, keeping the game's Controls file in step.
+fn key_bind(host: &mut dyn ClientHost, i: usize, key: &str) -> Result<(), ModKeyRefusal> {
+    let mapping = BINDINGS.with(|b| b.borrow().keys[i]).or_else(|| host.mod_key_mapping(ID, KEYS[i].id).ok());
+    let Some(mapping) = mapping else { return Err(ModKeyRefusal::NotRegistered) };
+    BINDINGS.with(|b| b.borrow_mut().keys[i] = Some(mapping));
+    mapping.set_binding(host, key, ClientModifiers::default())
+}
+/// Restores this mod's key `i` to its default.
+fn key_reset(host: &mut dyn ClientHost, i: usize) {
+    let mapping = BINDINGS.with(|b| b.borrow().keys[i]).or_else(|| host.mod_key_mapping(ID, KEYS[i].id).ok());
+    if let Some(mapping) = mapping {
+        BINDINGS.with(|b| b.borrow_mut().keys[i] = Some(mapping));
+        let _ = mapping.reset_binding(host);
+    }
 }
 
 const ID: &str = "daybreak";
 const HUD: &str = "daybreak:hud";
+
+/// One line to the menu's sound stream: what to play, how it is pitched and how loud.
+enum AudioCmd {
+    Play(sound::Cue, f32, f32),
+}
+static AUDIO: Mutex<Option<Sender<AudioCmd>>> = Mutex::new(None);
+/// The open stream. It must stay alive while sounds play: dropping it stops the stream.
+static STREAM: Mutex<Option<AudioStreamRef>> = Mutex::new(None);
+static AUDIO_WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The stream's own side: the game's mixer calls `read` for the frames it needs. Queued cues start here, and the
+/// buffer is filled with whatever is sounding (silence included) so the stream never takes silence for an end.
+struct SoundStream {
+    rx: Receiver<AudioCmd>,
+    mixer: sound::Mixer,
+    out: Vec<i16>,
+}
+impl AudioStream for SoundStream {
+    fn read(&mut self, pcm: &mut [i16]) -> usize {
+        loop {
+            match self.rx.try_recv() {
+                Ok(AudioCmd::Play(cue, pitch, level)) => self.mixer.play(cue, pitch, level),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => return 0,
+            }
+        }
+        let frames = pcm.len() / 2;
+        self.out.resize(frames * 2, 0);
+        self.mixer.render(frames, &mut self.out);
+        pcm[..frames * 2].copy_from_slice(&self.out);
+        frames
+    }
+}
+/// Opens the menu's sound stream. Where the game will not open one (no sound output, say), the floating menu falls
+/// back to the game's own sounds.
+fn start_stream<H: AudioClientHost + ?Sized>(host: &H) -> bool {
+    let spec = StreamSpec::new(SoundSource::Ui, 2, sound::RATE);
+    let (tx, rx) = mpsc::channel::<AudioCmd>();
+    let source = SoundStream { rx, mixer: sound::Mixer::new(), out: Vec::new() };
+    match host.open_audio_stream(&spec, Box::new(source)) {
+        Ok(stream) => {
+            *AUDIO.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+            *STREAM.lock().unwrap_or_else(|e| e.into_inner()) = Some(stream);
+            true
+        }
+        Err(e) => {
+            if !AUDIO_WARNED.swap(true, Ordering::Relaxed) {
+                eprintln!("[daybreak] no sound stream ({e:?}); using the game's sounds for the menu");
+            }
+            false
+        }
+    }
+}
+/// Opens the menu's sound stream at client setup.
+fn open_audio(host: &dyn ClientSetupContext) {
+    start_stream(host);
+}
+/// Opens the stream again when the game has stopped it (leaving a level, changing dimension, reloading sound).
+fn ensure_audio(host: &dyn ClientHost) {
+    let playing = STREAM.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.state() == AudioStreamState::Playing);
+    if !playing {
+        start_stream(host);
+    }
+}
+/// The game's own sound to stand in for a synth cue, when no stream could be opened.
+fn fallback_sound(c: sound::Cue) -> Option<Snd> {
+    use sound::Cue::*;
+    Some(match c {
+        Hover | Type => return None,
+        Click | Drawer | Shut => Snd::Click,
+        On => Snd::On,
+        Off | Close | Deny => Snd::Off,
+        Pick | Snap => Snd::Snap,
+        Drop => Snd::Drop,
+        Tick => Snd::Tick,
+        Undo => Snd::Off,
+        Open => Snd::Open,
+    })
+}
 
 struct Day {
     app: App,
@@ -90,10 +293,10 @@ impl Day {
         day
     }
     fn read_keys(&mut self, host: &dyn ClientHost) {
-        for (key, cap) in KEYS.iter().zip(&mut self.app.keys) {
-            let now = host.mod_key(ID, key.id).map_or_else(|| key.default.to_owned(), |k| k.0);
-            (cap.label, cap.changed) = (game::key_name(host, &now), now != key.default);
-            if key.id == KEYS[MENU_KEY].id {
+        for (i, cap) in self.app.keys.iter_mut().enumerate() {
+            let (now, changed) = key_binding(host, i);
+            (cap.label, cap.changed) = (game::key_name(host, &now), changed);
+            if i == MENU_KEY {
                 self.key = now;
             }
         }
@@ -142,6 +345,47 @@ impl Day {
         for s in sounds.into_iter().filter(|_| !self.app.muted()) {
             game::play(host, s);
         }
+        let cues = std::mem::take(&mut self.app.cues);
+        if !cues.is_empty() && !self.app.muted() {
+            ensure_audio(host);
+            let level = if self.app.doc.get(SETTINGS, "vol") == 1 { 1. } else { 0.55 };
+            let unsent = {
+                let mut guard = AUDIO.lock().unwrap_or_else(|e| e.into_inner());
+                match guard.take() {
+                    Some(tx) => {
+                        let mut failed = Vec::new();
+                        for (cue, pitch) in cues {
+                            if tx.send(AudioCmd::Play(cue, pitch, level)).is_err() {
+                                failed.push((cue, pitch));
+                            }
+                        }
+                        if failed.is_empty() {
+                            *guard = Some(tx);
+                        }
+                        failed
+                    }
+                    None => cues,
+                }
+            };
+            for (cue, _) in unsent {
+                if let Some(s) = fallback_sound(cue) {
+                    game::play(host, s);
+                }
+            }
+        }
+    }
+}
+
+/// Draws burning flames lower than the game's own, or not at all, when the game asks for a fire overlay.
+struct LowFire;
+static LOW_FIRE: LowFire = LowFire;
+impl BlockScreenEffectRenderer for LowFire {
+    fn submit(&self, _: &dyn ClientHost, render: BlockScreenEffectRender<'_>) -> bool {
+        if with(|d| d.app.doc.get(FIRE, "how") == 0) == Some(true) {
+            game::low_fire(render.draw);
+        }
+        // Either way the game's own quads stay out.
+        true
     }
 }
 
@@ -156,10 +400,26 @@ impl Hooks for Daybreak {
         }
     }
     fn register_gui_layers(&self, _: &RegistrationContext, e: &mut RegisterGuiLayersEvent<'_>) {
-        e.layers.push(GuiLayer { id: HUD.into(), placement: GuiLayerPlacement::AboveAll });
+        // While our screen is open it draws these itself, sharp, over the blur.
+        let _ = e.layers.register(
+            HUD.to_owned(),
+            GuiLayerPlacement::AboveAll,
+            Box::new(|host, draw| {
+                if !ours(host) && (!host.debug_overlay_visible() || with(|d| d.app.busy()) == Some(true)) {
+                    with(|d| d.draw(host, draw, AWAY));
+                }
+            }),
+        );
+    }
+    fn client_setup(&self, context: &mut dyn ClientSetupContext, _: &mut ClientSetupEvent) {
+        open_audio(context);
+        bind_keys(context);
     }
     fn client_stopping(&self, _: &mut dyn ClientHost, _: &mut ClientStoppingEvent) {
         with(|d| if !d.app.welcome { d.save() });
+        // Dropping the sender ends the stream's source, and dropping the handle stops the stream.
+        let _ = AUDIO.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let _ = STREAM.lock().unwrap_or_else(|e| e.into_inner()).take();
     }
     fn client_player_logging_in(&self, _: &mut dyn ClientHost, _: &mut ClientPlayerLoggingInEvent) {
         with(|d| {
@@ -202,10 +462,10 @@ impl Hooks for Daybreak {
 
     /// Opening, closing and binding need the game itself, so they wait for this moment and never happen while `DAY` is borrowed.
     fn render_frame_pre(&self, host: &mut dyn ClientHost, e: &mut RenderFramePreEvent) {
-        let pressed = host.consume_click(ID, KEYS[MENU_KEY].id);
-        let mark = host.consume_click(ID, KEYS[MARK_KEY].id);
-        let zoom = host.is_down(ID, KEYS[ZOOM_KEY].id);
-        let switches = [(BRIGHT, BRIGHT_KEY), (LIGHT, LIGHT_KEY)].map(|(i, k)| (i, host.consume_click(ID, KEYS[k].id)));
+        let pressed = key_click(&mut *host, MENU_KEY);
+        let mark = key_click(&mut *host, MARK_KEY);
+        let zoom = key_down(&*host, ZOOM_KEY);
+        let switches = [(BRIGHT, BRIGHT_KEY), (LIGHT, LIGHT_KEY)].map(|(i, k)| (i, key_click(&mut *host, k)));
         let playing = host.playing() && host.local_player().is_some();
         let open = ours(host);
         // The game's folder cannot be read before there is a world.
@@ -249,21 +509,20 @@ impl Hooks for Daybreak {
                     with(|d| d.save());
                 }
                 Act::Bind(k, key) => {
-                    let done = host.set_mod_key(ID, KEYS[k].id, &key, ClientModifiers::default());
-                    if let Err(e) = done {
+                    if let Err(e) = key_bind(&mut *host, k, &key) {
                         eprintln!("[daybreak] could not bind {key}: {e:?}");
                     }
-                    with(|d| d.read_keys(host));
+                    with(|d| d.read_keys(&*host));
                 }
                 Act::ResetKey(k) => {
-                    let _ = host.reset_mod_key(ID, KEYS[k].id);
-                    with(|d| d.read_keys(host));
+                    key_reset(&mut *host, k);
+                    with(|d| d.read_keys(&*host));
                 }
             }
         }
         if want && host.mod_screen_open(ID) {
             with(|d| {
-                d.read_keys(host);
+                d.read_keys(&*host);
                 d.mouse.drop_all();
                 d.open = true;
                 d.app.opened();
@@ -278,7 +537,7 @@ impl Hooks for Daybreak {
         with(|d| e.mouse_sensitivity = d.app.sensitivity(e.mouse_sensitivity));
     }
     fn mouse_scrolling(&self, host: &mut dyn ClientHost, e: &mut MouseScrollingEvent) -> Flow {
-        let held = host.is_down(ID, KEYS[ZOOM_KEY].id) && e.scroll[1] != 0.;
+        let held = key_down(&*host, ZOOM_KEY) && e.scroll[1] != 0.;
         if held && with(|d| d.app.doc.on[ZOOM].then(|| d.app.zoom_by(e.scroll[1] > 0.))).flatten().is_some() { Flow::Cancel } else { Flow::Continue }
     }
 
@@ -289,7 +548,7 @@ impl Hooks for Daybreak {
             let quads: Vec<WorldQuad> = if d.marks.is_empty() {
                 Vec::new()
             } else {
-                d.marks.patches(e.view.camera, night).into_iter().map(quad).collect()
+                d.marks.patches(e.view.camera_position(), night).into_iter().map(quad).collect()
             };
             let lines = if d.app.doc.on[BORDERS] {
                 borders::lines(d.reader.world.pos, i32::from(d.app.doc.get(BORDERS, "far")))
@@ -301,15 +560,10 @@ impl Hooks for Daybreak {
             return;
         };
         if !quads.is_empty() {
-            // Other mods share this space; when it is full the marks wait for the next frame.
-            let room = e.draw.usage();
-            let room = room.quad_capacity.saturating_sub(room.quads) as usize;
-            let _ = e.draw.quads(&quads[..quads.len().min(room)]);
+            let _ = e.draw.quads(&quads);
         }
         if !lines.is_empty() {
-            let room = e.draw.usage();
-            let room = room.line_capacity.saturating_sub(room.lines) as usize;
-            let _ = e.draw.lines(&lines[..lines.len().min(room)]);
+            let _ = e.draw.lines(&lines);
         }
     }
     fn mouse_button_pre(&self, host: &mut dyn ClientHost, e: &mut MouseButtonPreEvent) -> Flow {
@@ -329,7 +583,7 @@ impl Hooks for Daybreak {
     fn render_fog(&self, host: &dyn ClientHost, e: &mut RenderFogEvent<'_>) {
         with(|d| fx::fog(host, &d.app.doc, e));
     }
-    fn compute_fov_modifier(&self, _host: &dyn ClientHost, e: &mut ComputeFovModifierEvent<'_>) {
+    fn compute_fov_modifier(&self, _host: &dyn ClientHost, e: &mut ComputeFovModifierEvent) {
         with(|d| fx::fov(&d.app.doc, e));
     }
     fn render_hand(&self, _host: &dyn ClientHost, _e: &mut RenderHandEvent<'_, '_>) -> Flow {
@@ -347,15 +601,9 @@ impl Hooks for Daybreak {
     }
     fn extract_block_screen_effect(&self, _: &dyn ClientHost, e: &mut ExtractBlockScreenEffectEvent) -> Flow {
         if e.effect == BlockScreenEffect::Fire && with(|d| d.app.doc.on[FIRE]) == Some(true) {
-            e.custom_draw = true;
-            return Flow::Cancel;
+            e.set_custom_renderer(&LOW_FIRE);
         }
         Flow::Continue
-    }
-    fn block_screen_effect_draw(&self, _: &dyn ClientHost, e: &mut BlockScreenEffectDrawEvent<'_>) {
-        if e.effect == BlockScreenEffect::Fire && with(|d| d.app.doc.on[FIRE] && d.app.doc.get(FIRE, "how") == 0) == Some(true) {
-            game::low_fire(e.draw);
-        }
     }
     fn customize_boss_event_progress(&self, _: &dyn ClientHost, e: &mut CustomizeBossEventProgressEvent<'_>) -> Flow {
         BARS.set(BARS.get().max(e.y as f32 + 7.));
@@ -365,12 +613,6 @@ impl Hooks for Daybreak {
     fn gui_layer_pre(&self, _: &dyn ClientHost, e: &mut GuiLayerPreEvent<'_>) -> Flow {
         // Our list of effects replaces the game's icons.
         if e.layer == "minecraft:effects" && with(|d| d.app.doc.on[EFFECTS] && !d.app.welcome) == Some(true) { Flow::Cancel } else { Flow::Continue }
-    }
-    fn gui_layer_draw(&self, host: &dyn ClientHost, e: &mut GuiLayerDrawEvent<'_>) {
-        // While our screen is open it draws these itself, sharp, over the blur.
-        if e.layer == HUD && !ours(host) && (!host.debug_overlay_visible() || with(|d| d.app.busy()) == Some(true)) {
-            with(|d| d.draw(host, e.draw, AWAY));
-        }
     }
     fn menu_background(&self, host: &dyn ClientHost, e: &mut MenuBackgroundEvent<'_>) {
         if ours(host) {
@@ -392,7 +634,7 @@ impl Hooks for Daybreak {
         BLUR.set(blur.unwrap_or(0.));
     }
 
-    fn screen_mouse_button_pressed_pre(&self, host: &dyn ClientHost, e: &mut ScreenMouseButtonPressedPreEvent<'_>) -> Flow {
+    fn screen_mouse_button_pressed_pre(&self, host: &mut dyn ClientHost, e: &mut ScreenMouseButtonPressedPreEvent<'_>) -> Flow {
         if !ours(host) {
             return Flow::Continue;
         }
@@ -402,14 +644,16 @@ impl Hooks for Daybreak {
                 d.clip = host.clipboard_text();
                 d.mouse.press(e.screen.mouse);
             }
-            // While a key is asked for, the other mouse buttons count as keys.
-            1 => d.app.bind("key.mouse.right"),
+            // While a key is asked for, the other mouse buttons count as keys. Otherwise the right button
+            // opens and closes a module's options in the floating menu.
+            1 if d.app.binding.is_some() => d.app.bind("key.mouse.right"),
+            1 => d.app.right_click(),
             2 => d.app.bind("key.mouse.middle"),
             n => d.app.bind(&format!("key.mouse.{}", n + 1)),
         });
         Flow::Cancel
     }
-    fn screen_mouse_button_released_pre(&self, host: &dyn ClientHost, e: &mut ScreenMouseButtonReleasedPreEvent<'_>) -> Flow {
+    fn screen_mouse_button_released_pre(&self, host: &mut dyn ClientHost, e: &mut ScreenMouseButtonReleasedPreEvent<'_>) -> Flow {
         if !ours(host) {
             return Flow::Continue;
         }
@@ -418,14 +662,14 @@ impl Hooks for Daybreak {
         }
         Flow::Cancel
     }
-    fn screen_mouse_scrolled_pre(&self, host: &dyn ClientHost, e: &mut ScreenMouseScrolledPreEvent<'_>) -> Flow {
+    fn screen_mouse_scrolled_pre(&self, host: &mut dyn ClientHost, e: &mut ScreenMouseScrolledPreEvent<'_>) -> Flow {
         if !ours(host) {
             return Flow::Continue;
         }
         with(|d| d.mouse.turn(e.scroll[1] as f32));
         Flow::Cancel
     }
-    fn screen_key_pressed_pre(&self, host: &dyn ClientHost, e: &mut ScreenKeyPressedPreEvent<'_>) -> Flow {
+    fn screen_key_pressed_pre(&self, host: &mut dyn ClientHost, e: &mut ScreenKeyPressedPreEvent<'_>) -> Flow {
         if !ours(host) {
             return Flow::Continue;
         }
@@ -440,7 +684,7 @@ impl Hooks for Daybreak {
         });
         if took == Some(true) { Flow::Cancel } else { Flow::Continue }
     }
-    fn screen_char_typed_pre(&self, host: &dyn ClientHost, e: &mut ScreenCharTypedPreEvent<'_>) -> Flow {
+    fn screen_char_typed_pre(&self, host: &mut dyn ClientHost, e: &mut ScreenCharTypedPreEvent<'_>) -> Flow {
         if !ours(host) {
             return Flow::Continue;
         }
@@ -448,5 +692,30 @@ impl Hooks for Daybreak {
             with(|d| d.app.typed(e.c));
         }
         Flow::Cancel
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// What the game's lightmap does to a cell of colour `c` at brightness `b` (`native_lightmap`'s curve).
+    fn light(c: f32, b: f32) -> f32 {
+        let curved = 1. - (1. - c).powi(4);
+        (c + b * (curved - c)).clamp(0., 1.)
+    }
+    #[test]
+    fn fullbright_lifts_the_darkest_cell_to_its_strength() {
+        let floor = 0.0392;
+        assert_eq!(raised_brightness(0.5, 0.), 0.5);
+        assert!((light(floor, raised_brightness(0., 1.)) - 1.).abs() < 0.002);
+        assert!((light(floor, raised_brightness(0., 0.5)) - 0.5).abs() < 0.002);
+        assert!((light(floor, raised_brightness(0., 0.2)) - 0.2).abs() < 0.002);
+        assert!(raised_brightness(0., 1.) > raised_brightness(0., 0.5));
+    }
+    #[test]
+    fn fullbright_leaves_lit_cells_at_least_as_bright() {
+        for c in [0.0392, 0.1, 0.5, 1.0] {
+            let b = raised_brightness(0.5, 1.);
+            assert!(light(c, b) >= light(c, 0.5));
+        }
     }
 }

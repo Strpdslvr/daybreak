@@ -10,6 +10,10 @@ keeps the rest out of the way.
 resize it, and press Ctrl+Z to undo. **B** marks the spot you stand on, holding **C** zooms in, **N** turns on
 fullbright and **H** safe light. You can change all of them.
 
+In **Settings > Style** the menu can switch to a **Floating** ClickGUI: six panels you can drag anywhere, each header
+showing the sky of your world. Click a module to toggle it, right-click it for its options, click a header to fold it.
+The search covers setting names and small typos in both styles.
+
 | | |
 | --- | --- |
 | Coordinates | Position, biome, direction, and the matching Nether position |
@@ -51,13 +55,12 @@ Daybreak only runs on your computer. It sends nothing to servers and automates n
 
 You can also choose **Local .smod file** with the file from the [releases](https://gitlab.com/StripedSilver/daybreak/-/releases).
 
-Daybreak is made for Sunrise Nightly 2026-11-20. The launcher says whether it fits another build.
+Daybreak is made for Sunrise Dev 2026-12-02 · 814d486. The launcher says whether it fits another build.
 
 ## Develop
 
 `scripts/dev.sh` builds with the Sunrise launcher's own Rust (`sunrise-launcher rust install`) and the
-[newest mod tool from main](https://playsunrise.net/docs/modding/start/install-tool); the Nightly's older tool refuses
-`page.toml`.
+[newest mod tool from main](https://playsunrise.net/docs/modding/start/install-tool).
 
 ```sh
 scripts/dev.sh build              # target/sunrise-mod/daybreak.smod
@@ -68,7 +71,9 @@ scripts/dev.sh run --world Test   # a separate game folder under target/
 | File | What it holds |
 | --- | --- |
 | `src/features.rs` | Every feature, option and preset, as one table |
-| `src/app.rs`, `src/app/view.rs` | The menu: what it does, and how it draws |
+| `src/app.rs`, `src/app/view.rs` | The Classic menu: what it does, and how it draws |
+| `src/app/panels.rs` | The floating ClickGUI: panels, search bar, drawers and what a click feels like |
+| `src/search.rs`, `src/sound.rs` | Search both styles share, and the floating menu's synthesised sounds |
 | `src/paint.rs`, `src/motion.rs`, `src/sky.rs` | Drawing, mouse, springs, the header's sky |
 | `src/doc.rs`, `src/spots.rs` | Saved settings, and the waypoints of each world |
 | `src/game.rs`, `src/lib.rs` | The game's hooks, and what is read from it (the small `fx`, `chat` and `borders` modules only use its types) |

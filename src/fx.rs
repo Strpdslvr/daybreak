@@ -39,7 +39,7 @@ fn fog_data(doc: &Doc, fog: &mut FogData) {
 }
 
 /// Keeps the field of view as the player asked for it.
-pub fn fov(doc: &Doc, e: &mut ComputeFovModifierEvent<'_>) {
+pub fn fov(doc: &Doc, e: &mut ComputeFovModifierEvent) {
     e.modifier = fov_value(doc, e.modifier);
 }
 

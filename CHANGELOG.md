@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.6.0
+
+- **Latest Sunrise:** works on Sunrise Dev 2026-12-02 · 814d486.
+- **Floating menu:** a second menu style, under **Settings > Style** (Classic or Floating). Six panels you can drag
+  anywhere, each header showing the sky of your world: At a glance, Survival, Action, In the world, View and Daybreak.
+  Click a module to turn it on or off — the light spreads from your cursor, sparks fly, the panel nudges, and each row
+  plays its own soft chime. Right-click a module, or click its arrow, for its options inside the panel. Click a header
+  to fold it; drag it to move it, with guides for lining panels up.
+- **Search that finds more:** both styles now also cover setting names and forgive small typos ("armroe",
+  "cordinates"), and the floating style also matches a panel's name. Enter toggles the best match; Esc clears.
+- **Menu sounds:** Soft (default) or Full under **Settings > Sound**. The floating menu plays its own quiet synthesised
+  notes at once instead of waiting for the game's next tick.
+- **Layout is remembered:** panel positions, folds and open options are kept, and **Reset layout** is in Settings.
+- Classic stays the default, so your screen is unchanged until you switch.
+
 ## 0.5.0
 
 - **Fullbright:** now works on servers too, not only in your own worlds (client-side only).

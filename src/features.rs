@@ -285,6 +285,8 @@ pub static FEATURES: [Feature; COUNT] = [
         opts: &[
             Opt { key: "presets", label: "Start again from", kind: Kind::Presets, default: 0 },
             toggle("sounds", "Menu sounds", true),
+            Opt { key: "style", label: "Style", kind: Kind::Pick(&["Classic", "Floating"]), default: 0 },
+            Opt { key: "vol", label: "Sound", kind: Kind::Pick(&["Soft", "Full"]), default: 0 },
             Opt { key: "motion", label: "Motion", kind: Kind::Pick(&["Full", "Less"]), default: 0 },
             Opt { key: "blur", label: "Blur", kind: Kind::Range { min: 0, max: 10, step: 1, unit: "" }, default: 5 },
             Opt { key: "key", label: "Open the menu", kind: Kind::Key(MENU_KEY), default: 0 },
@@ -306,7 +308,40 @@ pub static PRESETS: [Preset; 3] = [
     Preset { name: "Everything", desc: "All of it, trim later", on: [true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, false, true, true, false, true, true, true, true, true], icons: &["item/compass_20", "item/comparator", "item/diamond_chestplate", "item/bundle", "item/spyglass"] },
 ];
 
+/// The floating menu's panels, in reading order: what sits where.
+pub struct Panel {
+    pub key: &'static str,
+    pub title: &'static str,
+    pub ids: &'static [usize],
+}
+#[allow(dead_code)]
+pub const PANEL_LOOK: usize = 0;
+#[allow(dead_code)]
+pub const PANEL_SURVIVE: usize = 1;
+#[allow(dead_code)]
+pub const PANEL_ACTION: usize = 2;
+#[allow(dead_code)]
+pub const PANEL_WORLD: usize = 3;
+#[allow(dead_code)]
+pub const PANEL_VIEW: usize = 4;
+#[allow(dead_code)]
+pub const PANEL_DAYBREAK: usize = 5;
+pub const PANEL_COUNT: usize = 6;
+pub static PANELS: [Panel; PANEL_COUNT] = [
+    Panel { key: "look", title: "At a glance", ids: &[COORDS, CLOCK, COMPASS, SPEED, PACE, LIGHT_LEVEL] },
+    Panel { key: "survive", title: "Survival", ids: &[GEAR, SUPPLIES, EFFECTS, PICKS, HUNGER] },
+    Panel { key: "action", title: "Action", ids: &[KEYSTROKES, ATTACK, USE, CHAT] },
+    Panel { key: "world", title: "In the world", ids: &[SPOTS, DEATH, LIGHT, BORDERS] },
+    Panel { key: "view", title: "View", ids: &[ZOOM, BRIGHT, FIRE, FOG, FOV, CLEAN] },
+    Panel { key: "daybreak", title: "Daybreak", ids: &[SETTINGS] },
+];
+/// The panel a feature lives in.
+pub fn panel_of(feature: usize) -> usize {
+    PANELS.iter().position(|p| p.ids.contains(&feature)).unwrap_or(0)
+}
+
 /// How well `query` (lower case) finds a feature: lower is better, `None` is no match.
+#[cfg(test)]
 pub fn score(f: &Feature, query: &str) -> Option<u8> {
     if query.is_empty() {
         return Some(0);
@@ -320,6 +355,7 @@ pub fn score(f: &Feature, query: &str) -> Option<u8> {
         None => None,
     }
 }
+#[cfg(test)]
 pub fn find(query: &str) -> Vec<usize> {
     let query = query.trim().to_lowercase();
     let mut hits: Vec<(u8, usize)> = FEATURES.iter().enumerate().filter_map(|(i, f)| Some((score(f, &query)?, i))).collect();

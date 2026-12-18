@@ -28,8 +28,8 @@ pub trait Canvas {
     fn gear(&mut self, n: usize, at: [f32; 2], size: f32);
     /// A kind of item the player has or had.
     fn item(&mut self, n: usize, at: [f32; 2], size: f32);
-    fn clip(&mut self, rect: [f32; 4]);
-    fn unclip(&mut self);
+    /// Draw `draw` clipped to `rect`, with a canvas of its own for that part of the picture.
+    fn clip(&mut self, rect: [f32; 4], draw: &mut dyn FnMut(&mut dyn Canvas));
     /// Where a point in the world is on screen, unless it is behind the player.
     fn project(&self, at: [f64; 3]) -> Option<[f32; 2]>;
 }
@@ -184,7 +184,7 @@ impl<'a> Painter<'a> {
         let (c, d) = (self.snap(t.x + (x + w) * t.scale), self.snap(t.y + (y + h) * t.scale));
         [a, b, c - a, d - b]
     }
-    pub fn clip(&mut self, x: f32, y: f32, w: f32, h: f32, draw: impl FnOnce(&mut Self)) {
+    pub fn clip(&mut self, x: f32, y: f32, w: f32, h: f32, draw: impl FnOnce(&mut Painter<'_>)) {
         let [x, y, w, h] = self.place(x, y, w, h);
         let mut r = [x, y, x + w.max(0.), y + h.max(0.)];
         if let Some(o) = self.clips.last() {
@@ -193,10 +193,25 @@ impl<'a> Painter<'a> {
         if r[2] <= r[0] || r[3] <= r[1] {
             return;
         }
+        let rect = [r[0], r[1], r[2] - r[0], r[3] - r[1]];
         self.clips.push(r);
-        self.canvas.clip([r[0], r[1], r[2] - r[0], r[3] - r[1]]);
-        draw(self);
-        self.canvas.unclip();
+        let (px, ww, hh, mut t) = (self.px, self.w, self.h, self.t);
+        let mut frames = std::mem::take(&mut self.frames);
+        let mut clips = std::mem::take(&mut self.clips);
+        let (m, ptr) = (&mut *self.m, &mut *self.ptr);
+        let canvas = &mut *self.canvas;
+        let mut once = Some(draw);
+        canvas.clip(rect, &mut |c| {
+            let Some(draw) = once.take() else { return };
+            let mut inner = Painter { canvas: c, m: &mut *m, ptr: &mut *ptr, px, w: ww, h: hh, t, frames: std::mem::take(&mut frames), clips: std::mem::take(&mut clips) };
+            draw(&mut inner);
+            frames = std::mem::take(&mut inner.frames);
+            clips = std::mem::take(&mut inner.clips);
+            t = inner.t;
+        });
+        self.frames = frames;
+        self.clips = clips;
+        self.t = t;
         self.clips.pop();
     }
     fn argb(&self, c: u32, a: f32) -> Option<u32> {
@@ -345,10 +360,9 @@ pub mod fake {
         fn texture(&mut self, _: &str, _: i32, _: [f32; 4], _: u32) {}
         fn gear(&mut self, _: usize, _: [f32; 2], _: f32) {}
         fn item(&mut self, _: usize, _: [f32; 2], _: f32) {}
-        fn clip(&mut self, _: [f32; 4]) {
+        fn clip(&mut self, _: [f32; 4], draw: &mut dyn FnMut(&mut dyn Canvas)) {
             self.depth += 1;
-        }
-        fn unclip(&mut self) {
+            draw(self);
             self.depth -= 1;
         }
         /// Looks along x from -1796.5, 72.6, 799.5 onto 960 by 540.
